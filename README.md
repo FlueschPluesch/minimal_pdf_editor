@@ -17,6 +17,8 @@ A fully standalone, cross-platform PDF Editor application written in Python and 
 - **Undo / Redo:** Full session history tracking for all actions. Revert or re-apply changes (moving, scaling, coloring, adding/deleting) with ease (up to 254 steps).
 - **True Vector Saves:** All modified elements and freehand drawings are written directly into the PDF backend as true vector drawings or native text objects using PyMuPDF – keeping your documents crisp and lightweight.
 - **Lossless Edits:** The application safely embeds your session state inside the PDF file itself. Whenever you re-open a modified PDF in the editor, all your added and edited elements remain fully selectable and interactive.
+- **Check for Updates & Graphical Windows Auto-Updater:** Check directly from the Settings menu (`⚙️ → Check for Updates`) for newer GitHub releases, view current vs. latest release details and release notes, open GitHub in your browser, or (on Windows) update directly with a live 4-step graphical progress window that closes the app, downloads and verifies the new `.exe`, replaces it safely with automatic rollback protection, and restarts with your previous PDF content and complete editing state restored.
+- **Crisp Zoom- & DPI-Aware Rendering:** Native PyMuPDF rendering matched to your current zoom level and display DPI scaling keeps text and vector content sharp on Windows 10/11 High-DPI displays.
 
 ## Requirements
 

@@ -3,14 +3,17 @@ Write-Host "Updating build version..."
 $versionFile = ".\version.json"
 if (Test-Path $versionFile) {
     $version = Get-Content $versionFile | ConvertFrom-Json
+    if (-not ($version.PSObject.Properties.Name -contains "version") -or [string]::IsNullOrWhiteSpace($version.version)) {
+        $version | Add-Member -NotePropertyName "version" -NotePropertyValue "V2.6.0" -Force
+    }
     $version.build_number = [int]$version.build_number + 1
     $version.year = (Get-Date).Year
     $version | ConvertTo-Json | Set-Content $versionFile
-    Write-Host "New Build Number: $($version.build_number)"
+    Write-Host "Release: $($version.version) | New Build Number: $($version.build_number)"
 } else {
-    $version = @{ build_number = 1; year = (Get-Date).Year }
+    $version = [ordered]@{ version = "V2.6.0"; build_number = 1; year = (Get-Date).Year }
     $version | ConvertTo-Json | Set-Content $versionFile
-    Write-Host "Initialized version.json with Build Number 1"
+    Write-Host "Initialized version.json with Release V2.6.0 and Build Number 1"
 }
 
 Write-Host "Setting up environment for PDF Editor..."
@@ -55,11 +58,22 @@ $buildArgs = @("-m", "PyInstaller", "--noconfirm", "--onefile", "--windowed")
 
 if (Test-Path ".\icon.ico") {
     $buildArgs += "--icon", "icon.ico"
+    $buildArgs += "--add-data", "icon.ico;."
 }
 
 $buildArgs += "--name", "Minimal_PDF_Editor"
 $buildArgs += "--add-data", "version.json;."
 $buildArgs += "--add-data", "icon.png;."
+
+# Bundle MSVC++ runtime DLLs into _MEIPASS root so PyMuPDF & Qt run on clean Windows 10/11 without VC++ Redistributable
+$qtBinDir = ".\venv\Lib\site-packages\PyQt6\Qt6\bin"
+foreach ($dllName in @("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll")) {
+    $dllPath = Join-Path $qtBinDir $dllName
+    if (Test-Path $dllPath) {
+        $buildArgs += "--add-binary", "$dllPath;."
+    }
+}
+
 $buildArgs += ".\main.py"
 
 & $python $buildArgs

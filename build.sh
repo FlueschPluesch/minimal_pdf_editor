@@ -3,11 +3,11 @@
 # Run this script to generate a single executable file for the PDF Editor App
 echo "Updating build version..."
 if [ -f "version.json" ]; then
-    # Use python to safely increment build number in JSON
-    python3 -c "import json, datetime; f=open('version.json','r+'); v=json.load(f); v['build_number']+=1; v['year']=datetime.datetime.now().year; f.seek(0); json.dump(v,f); f.truncate(); print(f'New Build Number: {v[\"build_number\"]}')"
+    # Use python to safely increment build number in JSON while preserving release version
+    python3 -c "import json, datetime; f=open('version.json','r+'); v=json.load(f); v.setdefault('version','V2.6.0'); v['build_number']+=1; v['year']=datetime.datetime.now().year; f.seek(0); json.dump(v,f,indent=4); f.truncate(); print(f'Release: {v[\"version\"]} | New Build Number: {v[\"build_number\"]}')"
 else
-    echo '{"build_number": 1, "year": 2026}' > version.json
-    echo "Initialized version.json with Build Number 1"
+    echo '{"version": "V2.6.0", "build_number": 1, "year": 2026}' > version.json
+    echo "Initialized version.json with Release V2.6.0 and Build Number 1"
 fi
 
 echo "Setting up environment for PDF Editor..."

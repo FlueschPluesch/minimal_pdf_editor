@@ -8,6 +8,43 @@ try:
 except ImportError:
     winreg = None
 
+_DLL_DIR_HANDLES = []
+
+
+def _ensure_bundled_windows_dlls():
+    """Ensure bundled MSVC++ runtime DLLs are registered and preloaded before PyMuPDF/Qt load."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return
+    meipass = getattr(sys, "_MEIPASS", None)
+    if not meipass:
+        return
+
+    qt_bin_dir = os.path.join(meipass, "PyQt6", "Qt6", "bin")
+    search_dirs = [d for d in (qt_bin_dir, meipass) if os.path.isdir(d)]
+
+    add_dll_dir = getattr(os, "add_dll_directory", None)
+    if add_dll_dir is not None:
+        for d in search_dirs:
+            try:
+                _DLL_DIR_HANDLES.append(add_dll_dir(d))
+            except OSError:
+                pass
+
+    import ctypes
+
+    for dll_name in ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll"):
+        for d in search_dirs:
+            dll_path = os.path.join(d, dll_name)
+            if os.path.isfile(dll_path):
+                try:
+                    ctypes.WinDLL(dll_path)
+                except OSError:
+                    pass
+                break
+
+
+_ensure_bundled_windows_dlls()
+
 import fitz  # PyMuPDF
 import logging
 import traceback
@@ -15,10 +52,10 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QGraphicsView, QGraphics
                              QGraphicsPixmapItem, QGraphicsTextItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsLineItem,
                              QVBoxLayout, QHBoxLayout,
                              QWidget, QPushButton, QFileDialog, QToolBar,
-                             QInputDialog, QMessageBox, QStyle, QColorDialog, QDoubleSpinBox, QLabel, QComboBox,
+                             QInputDialog, QMessageBox, QStyle, QProxyStyle, QStyleFactory, QColorDialog, QDoubleSpinBox, QLabel, QComboBox,
                              QMenu, QSizePolicy, QPlainTextEdit, QDialog, QLineEdit)
 
-def get_safe_log_path():
+def get_safe_log_path(filename="log.txt"):
     try:
         if sys.platform == "win32":
             base = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
@@ -29,11 +66,12 @@ def get_safe_log_path():
         
         path = os.path.join(base, "MinimalPDFEditor")
         os.makedirs(path, exist_ok=True)
-        return os.path.join(path, "log.txt")
+        return os.path.join(path, filename)
     except:
-        return "log.txt"
+        return filename
 
-LOG_PATH = get_safe_log_path()
+IS_UPDATER_MODE = len(sys.argv) >= 3 and sys.argv[1] == "--updater"
+LOG_PATH = get_safe_log_path("updater_log.txt" if IS_UPDATER_MODE else "log.txt")
 
 # Configure comprehensive error logging (overwriting on each start)
 logging.basicConfig(
@@ -50,11 +88,20 @@ def global_exception_handler(exc_type, exc_value, exc_traceback):
 
 sys.excepthook = global_exception_handler
 logger.info("Application started")
-from PyQt6.QtGui import QImage, QPixmap, QFont, QTransform, QWheelEvent, QPen, QColor, QPainter, QCursor, QIcon, QPolygonF, QFontMetricsF, QPainterPath, QShortcut, QKeySequence
-from PyQt6.QtCore import Qt, QSettings, QRectF, QByteArray, QBuffer, QIODevice, QPointF, QStandardPaths, QSize
+from PyQt6.QtGui import QImage, QPixmap, QFont, QTransform, QWheelEvent, QPen, QColor, QPainter, QCursor, QIcon, QPolygonF, QFontMetricsF, QPainterPath, QShortcut, QKeySequence, QPalette
+from PyQt6.QtCore import Qt, QSettings, QRectF, QByteArray, QBuffer, QIODevice, QPointF, QStandardPaths, QSize, QTimer
 import os
 import json
 import base64
+import shutil
+from updater import (
+    DEFAULT_APP_VERSION,
+    UpdateCheckDialog,
+    cleanup_stale_updater_dirs,
+    prepare_and_launch_updater,
+    restore_editor_session,
+    run_updater_mode,
+)
 
 DPI = 150
 PDF_ZOOM = DPI / 72.0  # Base rendering zoom from PDF to Scene
@@ -341,7 +388,7 @@ class HighlightItem(QGraphicsRectItem):
         max_pdf_x = 800  # fallback
         editor = getattr(view, 'parent_editor', None)
         if editor and hasattr(editor, 'pdf_bg_items') and editor.pdf_bg_items:
-            max_pdf_x = editor.pdf_bg_items[0].boundingRect().right()
+            max_pdf_x = editor.pdf_bg_items[0].sceneBoundingRect().right()
             
         # User requirements: max width 22.5%, 1% right margin inside the PDF
         max_box_width = max_pdf_x * 0.225
@@ -461,6 +508,7 @@ class HighlightItem(QGraphicsRectItem):
 class MovablePixmapItem(QGraphicsPixmapItem):
     def __init__(self, pixmap, img_path=None, item_type="image"):
         super().__init__(pixmap)
+        self.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.setFlags(QGraphicsPixmapItem.GraphicsItemFlag.ItemIsMovable | 
                       QGraphicsPixmapItem.GraphicsItemFlag.ItemIsSelectable |
                       QGraphicsPixmapItem.GraphicsItemFlag.ItemSendsGeometryChanges)
@@ -560,10 +608,16 @@ class MovablePixmapItem(QGraphicsPixmapItem):
             self.setPixmap(pixmap)
         elif self.type_str == "brush":
             if hasattr(self, 'drawing_points') and self.drawing_points:
-                pad = 20
-                rect = self.boundingRect()
-                w = int(rect.width()) if rect.width() > 0 else 60
-                h = int(rect.height()) if rect.height() > 0 else 60
+                existing_pm = self.pixmap()
+                if not existing_pm.isNull() and existing_pm.width() > 0 and existing_pm.height() > 0:
+                    w = existing_pm.width()
+                    h = existing_pm.height()
+                else:
+                    pad = bw + 2
+                    max_x = max(p[0] for p in self.drawing_points)
+                    max_y = max(p[1] for p in self.drawing_points)
+                    w = max(1, int(max_x + pad))
+                    h = max(1, int(max_y + pad))
                 pixmap = QPixmap(w, h)
                 pixmap.fill(Qt.GlobalColor.transparent)
                 painter = QPainter(pixmap)
@@ -883,6 +937,11 @@ class SearchLineEdit(QLineEdit):
 class PDFGraphicsView(QGraphicsView):
     def __init__(self, scene, parent=None):
         super().__init__(scene, parent)
+        self.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.TextAntialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+        )
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setMouseTracking(True)
@@ -1004,7 +1063,7 @@ class PDFGraphicsView(QGraphicsView):
         super().keyPressEvent(event)
 
 class PDFEditor(QMainWindow):
-    def __init__(self):
+    def __init__(self, skip_first_run=False):
         super().__init__()
         self.setWindowTitle("Minimal PDF Editor")
         self.setGeometry(100, 100, 1024, 768)
@@ -1017,12 +1076,14 @@ class PDFEditor(QMainWindow):
         self.add_date_to_filename = self.settings.value("add_date_to_filename", True, type=bool)
         
         # Load build version info
-        self.build_info = {"build_number": "Unknown", "year": "2026"}
+        self.build_info = {"version": DEFAULT_APP_VERSION, "build_number": "Unknown", "year": "2026"}
         try:
             version_file = resource_path("version.json")
             if os.path.exists(version_file):
-                with open(version_file, "r") as f:
-                    self.build_info = json.load(f)
+                with open(version_file, "r", encoding="utf-8") as f:
+                    loaded_info = json.load(f)
+                    if isinstance(loaded_info, dict):
+                        self.build_info.update(loaded_info)
         except Exception as e:
             logger.error(f"Failed to load version.json: {e}")
         
@@ -1086,6 +1147,10 @@ class PDFEditor(QMainWindow):
         
         self.page_rects = [] # stores (page_num, start_y, height)
         self.pdf_bg_items = []
+        self._rendered_pdf_scale = None
+        self._zoom_rerender_timer = QTimer(self)
+        self._zoom_rerender_timer.setSingleShot(True)
+        self._zoom_rerender_timer.timeout.connect(self.refresh_pdf_page_pixmaps)
         self.current_pdf_dir = None
         self.session_save_dir = None
         
@@ -1541,32 +1606,22 @@ class PDFEditor(QMainWindow):
         self.shortcut_find_prev = QShortcut(QKeySequence("Shift+F3"), self)
         self.shortcut_find_prev.activated.connect(self.search_prev)
         
-        # Check if we should ask to set as default (only on first start)
-        from PyQt6.QtCore import QTimer
-        QTimer.singleShot(500, self.check_first_run)
+        # Check if we should ask to set as default (only on first start, skipped during update session restore)
+        if not skip_first_run:
+            QTimer.singleShot(500, self.check_first_run)
+
+        self._screen_change_connected = False
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._screen_change_connected and self.windowHandle() is not None:
+            self._screen_change_connected = True
+            self.windowHandle().screenChanged.connect(
+                lambda _scr: self._zoom_rerender_timer.start(120) if self.doc and self.pdf_bg_items else None
+            )
 
     def create_app_icon(self):
-        icon_path = resource_path("icon.png")
-        if os.path.exists(icon_path):
-            return QIcon(icon_path)
-            
-        # Fallback to generated icon if icon.png is missing
-        pixmap = QPixmap(64, 64)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        
-        painter.setBrush(QColor("#007acc"))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(4, 4, 56, 56, 12, 12)
-        
-        painter.setPen(Qt.GlobalColor.white)
-        font = QFont("Arial", 16, QFont.Weight.Bold)
-        painter.setFont(font)
-        painter.drawText(QRectF(4, 4, 56, 56), Qt.AlignmentFlag.AlignCenter, "PDF")
-        
-        painter.end()
-        return QIcon(pixmap)
+        return load_app_icon()
 
     def zoom_in(self):
         self.view_zoom *= 1.2
@@ -1585,6 +1640,8 @@ class PDFEditor(QMainWindow):
         transform = QTransform()
         transform.scale(self.view_zoom, self.view_zoom)
         self.view.setTransform(transform)
+        if self.doc and self.pdf_bg_items:
+            self._zoom_rerender_timer.start(120)
 
     def show_settings_menu(self):
         menu = QMenu(self)
@@ -1604,6 +1661,9 @@ class PDFEditor(QMainWindow):
         """)
         about_action = menu.addAction("ℹ️ About")
         about_action.triggered.connect(self.show_about_dialog)
+        
+        update_action = menu.addAction("🔄 Check for Updates")
+        update_action.triggered.connect(self.check_for_updates)
         
         log_action = menu.addAction("📋 Log")
         log_action.triggered.connect(self.show_log_dialog)
@@ -1657,6 +1717,7 @@ class PDFEditor(QMainWindow):
         dialog.exec()
 
     def show_about_dialog(self):
+        app_version = self.build_info.get("version", DEFAULT_APP_VERSION)
         build_num = self.build_info.get("build_number", "Unknown")
         build_year = self.build_info.get("year", "2026")
         pymupdf_version = getattr(fitz, "__version__", "Unknown")
@@ -1665,11 +1726,27 @@ class PDFEditor(QMainWindow):
             f"<h3>Minimal PDF Editor</h3>"
             f"<p>A powerful and easy-to-use PDF editor built with Python and PyQt6.</p>"
             f"<p><b>Author:</b> FlueschPluesch<br>"
+            f"<b>Release:</b> {app_version}<br>"
             f"<b>Build Number:</b> {build_num}<br>"
             f"<b>Build Year:</b> {build_year}<br>"
             f"<b>PDF Engine (PyMuPDF):</b> v{pymupdf_version}</p>"
             f"<p>&copy; {build_year} FlueschPluesch</p>"
         )
+
+    def check_for_updates(self):
+        current_version = self.build_info.get("version", DEFAULT_APP_VERSION)
+        build_num = self.build_info.get("build_number", "Unknown")
+        dialog = UpdateCheckDialog(
+            self,
+            current_version=current_version,
+            build_number=build_num,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.update_requested and dialog.release_info:
+            prepare_and_launch_updater(
+                self,
+                dialog.release_info,
+                current_version=current_version,
+            )
 
     def set_as_default_pdf_editor(self):
         system = platform.system()
@@ -2146,8 +2223,60 @@ Categories=Office;Graphics;
                 self.doc = temp_doc
                 self.load_pdf()
 
+    def _get_target_pdf_render_scale(self):
+        """Compute native physical pixel scale for crisp PDF rendering at current zoom & display DPI."""
+        dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
+        dpr = max(1.0, dpr)
+        page_count = len(self.doc) if self.doc else 1
+        max_scale = 2.0 if page_count > 30 else 3.0
+        return max(0.35, min(max_scale, float(self.view_zoom) * dpr))
+
+    def _render_page_pixmap(self, page, render_scale=None):
+        """Render a PDF page natively at target screen resolution while preserving exact 150-DPI scene bounds."""
+        base_irect = (page.rect * fitz.Matrix(PDF_ZOOM, PDF_ZOOM)).irect
+        base_w = max(1, base_irect.width)
+        base_h = max(1, base_irect.height)
+
+        eff_scale = render_scale if render_scale is not None else self._get_target_pdf_render_scale()
+        mat = fitz.Matrix(PDF_ZOOM * eff_scale, PDF_ZOOM * eff_scale)
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+        pixmap = QPixmap.fromImage(img)
+        return pixmap, base_w, base_h, eff_scale
+
+    @staticmethod
+    def _apply_page_pixmap_to_item(bg_item, pixmap, base_w, base_h):
+        bg_item.setPixmap(pixmap)
+        bg_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        sx = base_w / max(1, pixmap.width())
+        sy = base_h / max(1, pixmap.height())
+        bg_item.setTransform(QTransform.fromScale(sx, sy))
+
+    def refresh_pdf_page_pixmaps(self, force_scale=None):
+        """Re-render PDF page backgrounds in-place to match current zoom/DPI without disturbing annotations."""
+        if not self.doc or not self.pdf_bg_items:
+            return
+        if len(self.pdf_bg_items) != len(self.doc):
+            return
+
+        target_scale = force_scale if force_scale is not None else self._get_target_pdf_render_scale()
+        if (
+            force_scale is None
+            and self._rendered_pdf_scale is not None
+            and abs(target_scale - self._rendered_pdf_scale) / max(self._rendered_pdf_scale, 0.01) < 0.05
+        ):
+            return
+
+        for page_num in range(len(self.doc)):
+            page = self.doc[page_num]
+            pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=target_scale)
+            self._apply_page_pixmap_to_item(self.pdf_bg_items[page_num], pixmap, base_w, base_h)
+        self._rendered_pdf_scale = target_scale
+
     def load_pdf(self):
         if not self.doc: return
+        self._zoom_rerender_timer.stop()
         self.scene.clear()
         self.page_rects = []
         self.pdf_bg_items = []
@@ -2157,28 +2286,26 @@ Categories=Office;Graphics;
         
         current_y = 0
         spacing = 20 # pixels between pages
-        
-        mat = fitz.Matrix(PDF_ZOOM, PDF_ZOOM)
+        eff_scale = self._get_target_pdf_render_scale()
         
         for page_num in range(len(self.doc)):
             page = self.doc[page_num]
-            pix = page.get_pixmap(matrix=mat)
-            
-            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
-            pixmap = QPixmap.fromImage(img)
+            pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=eff_scale)
             
             bg_item = self.scene.addPixmap(pixmap)
             bg_item.setPos(0, current_y)
+            self._apply_page_pixmap_to_item(bg_item, pixmap, base_w, base_h)
             self.pdf_bg_items.append(bg_item)
             
             self.page_rects.append({
                 'page_num': page_num,
                 'start_y': current_y,
-                'height': pix.height
+                'height': base_h
             })
             
-            current_y += pix.height + spacing
-            
+            current_y += base_h + spacing
+
+        self._rendered_pdf_scale = eff_scale
         self.scene.setSceneRect(self.scene.itemsBoundingRect())
         self.on_scroll_changed()
 
@@ -2851,21 +2978,27 @@ Categories=Office;Graphics;
             if item == self.highlight_preview_item: continue
             if isinstance(item, SearchHighlightItem): continue
 
-            pos = item.scenePos()
+            pos = item.pos()
             scale = item.scale()
             rot = item.rotation()
+            origin = item.transformOriginPoint()
 
             if isinstance(item, HighlightItem):
                 r = item.rect()
                 c = item.highlight_color
-                items_data.append({
+                hl_data = {
                     "type": "highlight",
                     "x": pos.x() + r.x(), "y": pos.y() + r.y(),
                     "w": r.width(), "h": r.height(),
                     "color": [c.red(), c.green(), c.blue()],
                     "comment": getattr(item, 'comment_text', ""),
                     "z": item.zValue()
-                })
+                }
+                if item.comment_box is not None:
+                    hl_data["comment_z"] = item.comment_box.zValue()
+                if item.comment_line is not None:
+                    hl_data["comment_line_z"] = item.comment_line.zValue()
+                items_data.append(hl_data)
                 continue
 
             if isinstance(item, MovableTextItem):
@@ -2873,6 +3006,7 @@ Categories=Office;Graphics;
                 items_data.append({
                     "type": "text", "text": item.toPlainText(),
                     "x": pos.x(), "y": pos.y(), "scale": scale, "rotation": rot,
+                    "origin": [origin.x(), origin.y()],
                     "color": [c.red(), c.green(), c.blue()],
                     "font_size": item.font_size,
                     "letter_spacing": item.letter_spacing,
@@ -2884,8 +3018,8 @@ Categories=Office;Graphics;
                 })
             elif isinstance(item, MovablePixmapItem):
                 c = getattr(item, 'color', Qt.GlobalColor.black)
-                if isinstance(c, QColor): c_val = [c.red(), c.green(), c.blue()]
-                else: c_val = [0,0,0]
+                qc = c if isinstance(c, QColor) else QColor(c)
+                c_val = [qc.red(), qc.green(), qc.blue()] if qc.isValid() else [0, 0, 0]
                 
                 scale_x = getattr(item, 'scale_x', scale)
                 scale_y = getattr(item, 'scale_y', scale)
@@ -2893,6 +3027,7 @@ Categories=Office;Graphics;
                 data = {
                     "type": item.type_str,
                     "x": pos.x(), "y": pos.y(), "scale": scale, "scale_x": scale_x, "scale_y": scale_y, "rotation": rot,
+                    "origin": [origin.x(), origin.y()],
                     "color": c_val,
                     "filled": getattr(item, 'filled', False),
                     "border_width": getattr(item, 'border_width', 3),
@@ -2901,6 +3036,10 @@ Categories=Office;Graphics;
                 
                 if item.type_str == "brush" and hasattr(item, 'drawing_points'):
                     data["drawing_points"] = item.drawing_points
+                    pm = item.pixmap()
+                    if pm.width() > 0 and pm.height() > 0:
+                        data["pixmap_w"] = pm.width()
+                        data["pixmap_h"] = pm.height()
                 
                 if item.type_str in ["image", "signature"]:
                     img = item.pixmap().toImage()
@@ -2924,6 +3063,7 @@ Categories=Office;Graphics;
                 scale_x = item_data.get("scale_x", scale)
                 scale_y = item_data.get("scale_y", scale)
                 rot = item_data.get("rotation", 0.0)
+                saved_origin = item_data.get("origin")
 
                 if t == "highlight":
                     c = item_data.get("color", [255, 235, 0])
@@ -2931,12 +3071,24 @@ Categories=Office;Graphics;
                     rect = QRectF(0, 0, item_data["w"], item_data["h"])
                     item = HighlightItem(rect, color)
                     item.setPos(x, y)
-                    item.setZValue(item_data.get("z", self.z_highlight))
-                    if item_data.get("z", 0) > self.z_highlight: self.z_highlight = item_data["z"]
+                    hl_z = item_data.get("z", self.z_highlight)
+                    item.setZValue(hl_z)
+                    if hl_z > self.z_highlight: self.z_highlight = hl_z
                     self.scene.addItem(item)
                     comment = item_data.get("comment", "")
                     if comment:
                         item.set_comment(comment)
+                        if item.comment_line is not None:
+                            line_z = item_data.get("comment_line_z", hl_z + 0.001)
+                            item.comment_line.setZValue(line_z)
+                        if item.comment_box is not None:
+                            if "comment_z" in item_data:
+                                box_z = item_data["comment_z"]
+                            else:
+                                self.z_comment += 0.01
+                                box_z = self.z_comment
+                            item.comment_box.setZValue(box_z)
+                            if box_z > self.z_comment: self.z_comment = box_z
                     continue
 
                 if t == "text":
@@ -2955,9 +3107,12 @@ Categories=Office;Graphics;
                     )
                     color_arr = item_data.get("color", [0,0,0])
                     item.setDefaultTextColor(QColor(color_arr[0], color_arr[1], color_arr[2]))
+                    if isinstance(saved_origin, list) and len(saved_origin) == 2:
+                        item.setTransformOriginPoint(QPointF(saved_origin[0], saved_origin[1]))
+                    elif rot != 0.0:
+                        item.setTransformOriginPoint(item.boundingRect().center())
                     item.setScale(scale)
                     item.setPos(x, y)
-                    item.setTransformOriginPoint(item.boundingRect().center())
                     item.setRotation(rot)
                     item.setZValue(item_data.get("z", self.z_general))
                     if item_data.get("z", 0) > self.z_general: self.z_general = item_data["z"]
@@ -2975,22 +3130,37 @@ Categories=Office;Graphics;
                             pixmap = QPixmap.fromImage(img)
                             item = MovablePixmapItem(pixmap, item_type=t)
                             item.color = qcolor
+                            if isinstance(saved_origin, list) and len(saved_origin) == 2:
+                                item.setTransformOriginPoint(QPointF(saved_origin[0], saved_origin[1]))
+                            elif rot != 0.0:
+                                item.setTransformOriginPoint(item.boundingRect().center())
                             item.setScaleXY(scale_x, scale_y)
                             item.setPos(x, y)
-                            item.setTransformOriginPoint(item.boundingRect().center())
                             item.setRotation(rot)
                             item.setZValue(item_data.get("z", self.z_general))
                             if item_data.get("z", 0) > self.z_general: self.z_general = item_data["z"]
                             self.scene.addItem(item)
                     else:
-                        item = MovablePixmapItem(QPixmap(), item_type=t)
+                        pw = item_data.get("pixmap_w")
+                        ph = item_data.get("pixmap_h")
+                        init_pm = (
+                            QPixmap(int(pw), int(ph))
+                            if t == "brush" and isinstance(pw, (int, float)) and isinstance(ph, (int, float)) and pw > 0 and ph > 0
+                            else QPixmap()
+                        )
+                        item = MovablePixmapItem(init_pm, item_type=t)
                         item.color = qcolor
                         item.filled = item_data.get("filled", False)
                         item.border_width = item_data.get("border_width", 3)
+                        if "drawing_points" in item_data:
+                            item.drawing_points = [tuple(p) for p in item_data["drawing_points"]]
                         item.redraw()
+                        if isinstance(saved_origin, list) and len(saved_origin) == 2:
+                            item.setTransformOriginPoint(QPointF(saved_origin[0], saved_origin[1]))
+                        elif rot != 0.0:
+                            item.setTransformOriginPoint(item.boundingRect().center())
                         item.setScaleXY(scale_x, scale_y)
                         item.setPos(x, y)
-                        item.setTransformOriginPoint(item.boundingRect().center())
                         item.setRotation(rot)
                         item.setZValue(item_data.get("z", self.z_general))
                         if item_data.get("z", 0) > self.z_general: self.z_general = item_data["z"]
@@ -3123,14 +3293,7 @@ Categories=Office;Graphics;
         
         self.original_pdf_bytes = temp_doc.tobytes()
         self.doc = fitz.open("pdf", self.original_pdf_bytes)
-        
-        mat = fitz.Matrix(PDF_ZOOM, PDF_ZOOM)
-        for page_num in range(len(self.doc)):
-            page = self.doc[page_num]
-            pix = page.get_pixmap(matrix=mat)
-            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888)
-            pixmap = QPixmap.fromImage(img)
-            self.pdf_bg_items[page_num].setPixmap(pixmap)
+        self.refresh_pdf_page_pixmaps(force_scale=self._get_target_pdf_render_scale())
 
     def _build_save_filename(self):
         """Build a suggested filename with suffixes based on modifications."""
@@ -3561,27 +3724,40 @@ Categories=Office;Graphics;
             if hasattr(self, 'floating_menu'):
                 self.floating_menu.hide()
                 
+            prev_scale = self._rendered_pdf_scale
+            upgraded_for_print = False
+            if prev_scale is None or prev_scale < 2.0:
+                self.refresh_pdf_page_pixmaps(force_scale=2.0)
+                upgraded_for_print = True
+
             painter = QPainter(printer)
-            
-            for i, p_rect in enumerate(self.page_rects):
-                if i > 0:
-                    printer.newPage()
-                
-                # Original PDF page size in points
-                page = self.doc[p_rect['page_num']]
-                p_width = page.rect.width
-                p_height = page.rect.height
-                
-                # Rect in the QGraphicsScene corresponding to this page
-                scene_rect = QRectF(0, p_rect['start_y'], p_width * PDF_ZOOM, p_height * PDF_ZOOM)
-                
-                # Get printable area on the printer page in pixels at the printer's resolution
-                printer_rect = printer.pageLayout().paintRectPixels(printer.resolution())
-                
-                # Render the scene_rect onto the printer_rect
-                self.scene.render(painter, QRectF(printer_rect), scene_rect)
-                
-            painter.end()
+            painter.setRenderHints(
+                QPainter.RenderHint.Antialiasing
+                | QPainter.RenderHint.TextAntialiasing
+                | QPainter.RenderHint.SmoothPixmapTransform
+            )
+            try:
+                for i, p_rect in enumerate(self.page_rects):
+                    if i > 0:
+                        printer.newPage()
+                    
+                    # Original PDF page size in points
+                    page = self.doc[p_rect['page_num']]
+                    p_width = page.rect.width
+                    p_height = page.rect.height
+                    
+                    # Rect in the QGraphicsScene corresponding to this page
+                    scene_rect = QRectF(0, p_rect['start_y'], p_width * PDF_ZOOM, p_height * PDF_ZOOM)
+                    
+                    # Get printable area on the printer page in pixels at the printer's resolution
+                    printer_rect = printer.pageLayout().paintRectPixels(printer.resolution())
+                    
+                    # Render the scene_rect onto the printer_rect
+                    self.scene.render(painter, QRectF(printer_rect), scene_rect)
+            finally:
+                painter.end()
+                if upgraded_for_print:
+                    self.refresh_pdf_page_pixmaps(force_scale=prev_scale or self._get_target_pdf_render_scale())
             
             # Restore selection
             for item in selected_items:
@@ -3761,21 +3937,234 @@ Categories=Office;Graphics;
         self.current_search_index = (self.current_search_index - 1) % len(self.search_matches)
         self.update_search_active_match()
 
+def parse_startup_args(argv):
+    """Parse internal updater/session flags while preserving raw positional PDF paths."""
+    result = {
+        "mode": "editor",
+        "manifest_path": None,
+        "restore_session": None,
+        "update_ack": None,
+        "cleanup_updater": None,
+        "positional": [],
+    }
+    args = list(argv[1:]) if len(argv) > 1 else []
+    if len(args) >= 2 and args[0] == "--updater":
+        result["mode"] = "updater"
+        result["manifest_path"] = args[1]
+        return result
+
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == "--restore-session" and i + 1 < len(args):
+            result["restore_session"] = args[i + 1]
+            i += 2
+        elif token == "--update-ack" and i + 1 < len(args):
+            result["update_ack"] = args[i + 1]
+            i += 2
+        elif token == "--cleanup-updater" and i + 1 < len(args):
+            result["cleanup_updater"] = args[i + 1]
+            i += 2
+        else:
+            result["positional"].append(token)
+            i += 1
+    return result
+
+
+def schedule_updater_cleanup(cleanup_dir, parent=None, max_attempts=40, initial_delay_ms=1500):
+    """Asynchronously remove temporary updater directory after updater exits."""
+    if not cleanup_dir:
+        return
+    from PyQt6.QtCore import QTimer
+
+    attempts = {"count": 0}
+    timer = QTimer(parent)
+    timer.setInterval(500)
+
+    def _try_cleanup():
+        attempts["count"] += 1
+        if not os.path.exists(cleanup_dir):
+            timer.stop()
+            return
+        shutil.rmtree(cleanup_dir, ignore_errors=True)
+        if not os.path.exists(cleanup_dir) or attempts["count"] >= max_attempts:
+            timer.stop()
+
+    timer.timeout.connect(_try_cleanup)
+    if initial_delay_ms > 0:
+        QTimer.singleShot(initial_delay_ms, timer.start)
+    else:
+        timer.start()
+
+
+class DarkFusionProxyStyle(QProxyStyle):
+    """Consistent Fusion dark theme with crisp vector spinbox & combobox arrows across Qt 6 / Win 10 & 11."""
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element in (
+            QStyle.PrimitiveElement.PE_IndicatorSpinUp,
+            QStyle.PrimitiveElement.PE_IndicatorSpinDown,
+            QStyle.PrimitiveElement.PE_IndicatorArrowDown,
+        ):
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+            hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+            if not enabled:
+                color = QColor("#666666")
+            elif hovered:
+                color = QColor("#ffffff")
+            else:
+                color = QColor("#d4d4d4")
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            r = option.rect
+            cx = r.center().x() + 0.5
+            cy = r.center().y() + 0.5
+            if element == QStyle.PrimitiveElement.PE_IndicatorSpinUp:
+                w, h = 4.0, 2.5
+                poly = QPolygonF([QPointF(cx, cy - h), QPointF(cx - w, cy + h), QPointF(cx + w, cy + h)])
+            else:
+                w = 4.2 if element == QStyle.PrimitiveElement.PE_IndicatorArrowDown else 4.0
+                h = 2.8 if element == QStyle.PrimitiveElement.PE_IndicatorArrowDown else 2.5
+                poly = QPolygonF([QPointF(cx, cy + h), QPointF(cx - w, cy - h), QPointF(cx + w, cy - h)])
+            painter.drawPolygon(poly)
+            painter.restore()
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
+def apply_dark_app_style(app: QApplication) -> None:
+    """Apply Fusion dark palette & crisp vector indicator arrows (prevents Qt 6.12 Win11 dark-box spinbox bug)."""
+    fusion = QStyleFactory.create("Fusion")
+    if fusion is not None:
+        app.setStyle(DarkFusionProxyStyle(fusion))
+
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor("#1e1e1e"))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor("#cccccc"))
+    pal.setColor(QPalette.ColorRole.Base, QColor("#252526"))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#2d2d30"))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#252526"))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.Text, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.Button, QColor("#333333"))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor("#dcdcdc"))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.Link, QColor("#4ec9b0"))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor("#007acc"))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+    pal.setColor(QPalette.ColorRole.Mid, QColor("#3e3e42"))
+    pal.setColor(QPalette.ColorRole.Dark, QColor("#181818"))
+    pal.setColor(QPalette.ColorRole.Light, QColor("#4a4a4e"))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#666666"))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#666666"))
+    pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, QColor("#666666"))
+    app.setPalette(pal)
+
+
+def set_windows_app_user_model_id(app_id: str) -> None:
+    """Bind the Windows taskbar identity before creating QApplication so the app icon is always shown."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+        shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception as e:
+        logger.debug(f"Could not set Windows AppUserModelID: {e}")
+
+
+def get_preferred_app_icon_path() -> str:
+    """Prefer multi-resolution icon.ico on Windows (crisp taskbar sizes), falling back to icon.png."""
+    candidates = ("icon.ico", "icon.png") if sys.platform == "win32" else ("icon.png", "icon.ico")
+    for name in candidates:
+        path = resource_path(name)
+        if os.path.exists(path):
+            return path
+    return resource_path("icon.png")
+
+
+def load_app_icon() -> QIcon:
+    """Load the best available application icon with graceful fallback."""
+    candidates = ("icon.ico", "icon.png") if sys.platform == "win32" else ("icon.png", "icon.ico")
+    for name in candidates:
+        path = resource_path(name)
+        if os.path.exists(path):
+            icon = QIcon(path)
+            if not icon.isNull():
+                return icon
+
+    # Fallback to generated icon if icon assets are missing
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    painter.setBrush(QColor("#007acc"))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawRoundedRect(4, 4, 56, 56, 12, 12)
+
+    painter.setPen(Qt.GlobalColor.white)
+    font = QFont("Arial", 16, QFont.Weight.Bold)
+    painter.setFont(font)
+    painter.drawText(QRectF(4, 4, 56, 56), Qt.AlignmentFlag.AlignCenter, "PDF")
+
+    painter.end()
+    return QIcon(pixmap)
+
+
 if __name__ == "__main__":
+    startup_args = parse_startup_args(sys.argv)
+
+    if startup_args["mode"] == "updater":
+        set_windows_app_user_model_id("FlueschPluesch.MinimalPDFEditor.Updater")
+        sys.exit(
+            run_updater_mode(
+                startup_args["manifest_path"],
+                icon_path=get_preferred_app_icon_path(),
+            )
+        )
+
+    cleanup_stale_updater_dirs()
+
+    set_windows_app_user_model_id("FlueschPluesch.MinimalPDFEditor")
     app = QApplication(sys.argv)
+    apply_dark_app_style(app)
     app.setOrganizationName("MinimalPDFEditor")
     app.setApplicationName("MinimalPDFEditor")
-    window = PDFEditor()
+    app.setWindowIcon(load_app_icon())
+    window = PDFEditor(skip_first_run=bool(startup_args["restore_session"]))
     window.showMaximized()
-    
-    if len(sys.argv) > 1:
+
+    if startup_args["restore_session"]:
+        app.processEvents()
+        session_dir = startup_args["restore_session"]
+        restored = restore_editor_session(window, session_dir)
+        app.processEvents()
+        if startup_args["update_ack"]:
+            try:
+                ack_tmp = startup_args["update_ack"] + ".tmp"
+                with open(ack_tmp, "w", encoding="utf-8") as ack_f:
+                    ack_f.write("restored" if restored else "failed")
+                os.replace(ack_tmp, startup_args["update_ack"])
+            except OSError as e:
+                logger.error(f"Could not write update ack file: {e}")
+        if restored:
+            shutil.rmtree(session_dir, ignore_errors=True)
+    elif startup_args["positional"]:
+        pos_args = startup_args["positional"]
         # Strip potential wrapping quotes from the argument
-        file_path = sys.argv[1].strip('\'"')
+        file_path = pos_args[0].strip('\'"')
         file_path = os.path.abspath(file_path)
         
         # If the path doesn't exist directly, check if it was split by spaces without quotes
         if not os.path.exists(file_path):
-            joined_path = " ".join(sys.argv[1:]).strip('\'"')
+            joined_path = " ".join(pos_args).strip('\'"')
             joined_path = os.path.abspath(joined_path)
             if os.path.exists(joined_path):
                 file_path = joined_path
@@ -3785,5 +4174,8 @@ if __name__ == "__main__":
             window.open_pdf_file(file_path)
         else:
             logger.warning(f"Startup file path not found or invalid: {file_path}")
+
+    if startup_args["cleanup_updater"]:
+        schedule_updater_cleanup(startup_args["cleanup_updater"], parent=window)
             
     sys.exit(app.exec())
