@@ -1,0 +1,577 @@
+import base64
+import json
+import logging
+
+import pymupdf as fitz
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QImage, QPixmap, QTransform
+from PyQt6.QtWidgets import QMessageBox
+
+from editor.constants import PDF_ZOOM
+from editor.pixmap_items import MovablePixmapItem
+from editor.text_highlight_items import HighlightItem, MovableTextItem
+from editor.widgets import SearchHighlightItem
+
+logger = logging.getLogger(__name__)
+
+
+class StateHistoryMixin:
+    """Lossless state serialization/restoration, Undo/Redo history, and PDF content extraction (Edit PDF)."""
+
+    def _reset_history_for_new_document(self):
+        self._history_coalesce_timer.stop()
+        self._history_coalesce_key = None
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self._pixmap_png_cache.clear()
+        self.z_highlight = 10.0
+        self.z_general = 100.0
+        self.z_comment = 1000.0
+        self.update_undo_redo_buttons()
+
+    def get_state(self):
+        items_data = []
+        for item in self.scene.items():
+            if item in self.pdf_bg_items:
+                continue
+            if item == self.ghost_item:
+                continue
+            if item == self.highlight_preview_item:
+                continue
+            if isinstance(item, SearchHighlightItem):
+                continue
+
+            pos = item.pos()
+            scale = item.scale()
+            rot = item.rotation()
+            origin = item.transformOriginPoint()
+
+            if isinstance(item, HighlightItem):
+                r = item.rect()
+                c = item.highlight_color
+                hl_data = {
+                    "type": "highlight",
+                    "x": pos.x() + r.x(),
+                    "y": pos.y() + r.y(),
+                    "w": r.width(),
+                    "h": r.height(),
+                    "color": [c.red(), c.green(), c.blue()],
+                    "comment": getattr(item, "comment_text", ""),
+                    "z": item.zValue(),
+                }
+                if item.comment_box is not None:
+                    hl_data["comment_z"] = item.comment_box.zValue()
+                if item.comment_line is not None:
+                    hl_data["comment_line_z"] = item.comment_line.zValue()
+                items_data.append(hl_data)
+                continue
+
+            if isinstance(item, MovableTextItem):
+                c = item.defaultTextColor()
+                items_data.append(
+                    {
+                        "type": "text",
+                        "text": item.toPlainText(),
+                        "x": pos.x(),
+                        "y": pos.y(),
+                        "scale": scale,
+                        "rotation": rot,
+                        "origin": [origin.x(), origin.y()],
+                        "color": [c.red(), c.green(), c.blue()],
+                        "font_size": item.font_size,
+                        "letter_spacing": item.letter_spacing,
+                        "font_family": getattr(item, "font_family", "Courier New"),
+                        "bold": getattr(item, "font_bold", False),
+                        "italic": getattr(item, "font_italic", False),
+                        "underline": getattr(item, "font_underline", False),
+                        "z": item.zValue(),
+                    }
+                )
+            elif isinstance(item, MovablePixmapItem):
+                c = getattr(item, "color", Qt.GlobalColor.black)
+                qc = c if isinstance(c, QColor) else QColor(c)
+                c_val = [qc.red(), qc.green(), qc.blue()] if qc.isValid() else [0, 0, 0]
+
+                scale_x = getattr(item, "scale_x", scale)
+                scale_y = getattr(item, "scale_y", scale)
+
+                data = {
+                    "type": item.type_str,
+                    "x": pos.x(),
+                    "y": pos.y(),
+                    "scale": scale,
+                    "scale_x": scale_x,
+                    "scale_y": scale_y,
+                    "rotation": rot,
+                    "origin": [origin.x(), origin.y()],
+                    "color": c_val,
+                    "filled": getattr(item, "filled", False),
+                    "border_width": getattr(item, "border_width", 3),
+                    "z": item.zValue(),
+                }
+
+                if item.type_str == "brush" and hasattr(item, "drawing_points"):
+                    data["drawing_points"] = item.drawing_points
+                    pm = item.pixmap()
+                    if pm.width() > 0 and pm.height() > 0:
+                        data["pixmap_w"] = pm.width()
+                        data["pixmap_h"] = pm.height()
+
+                if item.type_str in ["image", "signature"]:
+                    pm = item.pixmap()
+                    ck = pm.cacheKey()
+                    cached_b64 = self._pixmap_png_cache.get(ck)
+                    if cached_b64 is not None:
+                        self._pixmap_png_cache.move_to_end(ck)
+                        data["b64_png"] = cached_b64
+                    else:
+                        img = pm.toImage()
+                        ba = QByteArray()
+                        buf = QBuffer(ba)
+                        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                        img.save(buf, "PNG")
+                        b64_png = base64.b64encode(ba.data()).decode("utf-8")
+                        self._pixmap_png_cache[ck] = b64_png
+                        if len(self._pixmap_png_cache) > 256:
+                            self._pixmap_png_cache.popitem(last=False)
+                        data["b64_png"] = b64_png
+
+                items_data.append(data)
+        return json.dumps({"items": items_data})
+
+    def restore_state(self, json_str, *, raise_on_error=False):
+        try:
+            data = json.loads(json_str)
+            if not isinstance(data, dict):
+                raise ValueError("Editor state payload must be a JSON object.")
+            items = data.get("items", [])
+            if not isinstance(items, list):
+                raise ValueError("Editor state 'items' field must be a list.")
+            for item_data in items:
+                if not isinstance(item_data, dict):
+                    raise ValueError("Editor state item entry must be a JSON object.")
+                t = item_data["type"]
+                x = item_data["x"]
+                y = item_data["y"]
+                scale = item_data.get("scale", 1.0)
+                scale_x = item_data.get("scale_x", scale)
+                scale_y = item_data.get("scale_y", scale)
+                rot = item_data.get("rotation", 0.0)
+                saved_origin = item_data.get("origin")
+
+                if t == "highlight":
+                    c = item_data.get("color", [255, 235, 0])
+                    color = QColor(c[0], c[1], c[2])
+                    rect = QRectF(0, 0, item_data["w"], item_data["h"])
+                    item = HighlightItem(rect, color)
+                    item.setPos(x, y)
+                    hl_z = item_data.get("z", self.z_highlight)
+                    item.setZValue(hl_z)
+                    if hl_z > self.z_highlight:
+                        self.z_highlight = hl_z
+                    self.scene.addItem(item)
+                    comment = item_data.get("comment", "")
+                    if comment:
+                        item.set_comment(comment)
+                        if item.comment_line is not None:
+                            line_z = item_data.get("comment_line_z", hl_z + 0.001)
+                            item.comment_line.setZValue(line_z)
+                        if item.comment_box is not None:
+                            if "comment_z" in item_data:
+                                box_z = item_data["comment_z"]
+                            else:
+                                self.z_comment += 0.01
+                                box_z = self.z_comment
+                            item.comment_box.setZValue(box_z)
+                            if box_z > self.z_comment:
+                                self.z_comment = box_z
+                    continue
+
+                if t == "text":
+                    font_family = item_data.get("font_family", "Courier New")
+                    bold = item_data.get("bold", False)
+                    italic = item_data.get("italic", False)
+                    underline = item_data.get("underline", False)
+                    item = MovableTextItem(
+                        item_data["text"],
+                        font_size=item_data.get("font_size", 16),
+                        letter_spacing=item_data.get("letter_spacing", 0.0),
+                        font_family=font_family,
+                        bold=bold,
+                        italic=italic,
+                        underline=underline,
+                    )
+                    color_arr = item_data.get("color", [0, 0, 0])
+                    item.setDefaultTextColor(QColor(color_arr[0], color_arr[1], color_arr[2]))
+                    if isinstance(saved_origin, list) and len(saved_origin) == 2:
+                        item.setTransformOriginPoint(QPointF(saved_origin[0], saved_origin[1]))
+                    elif rot != 0.0:
+                        item.setTransformOriginPoint(item.boundingRect().center())
+                    item.setScale(scale)
+                    item.setPos(x, y)
+                    item.setRotation(rot)
+                    item.setZValue(item_data.get("z", self.z_general))
+                    if item_data.get("z", 0) > self.z_general:
+                        self.z_general = item_data["z"]
+                    self.scene.addItem(item)
+                else:
+                    color_arr = item_data.get("color", [0, 0, 0])
+                    qcolor = QColor(color_arr[0], color_arr[1], color_arr[2])
+
+                    if t in ["image", "signature"]:
+                        b64 = item_data.get("b64_png", "")
+                        if b64:
+                            ba = QByteArray(base64.b64decode(b64))
+                            img = QImage()
+                            img.loadFromData(ba, "PNG")
+                            pixmap = QPixmap.fromImage(img)
+                            item = MovablePixmapItem(pixmap, item_type=t)
+                            item.color = qcolor
+                            if isinstance(saved_origin, list) and len(saved_origin) == 2:
+                                item.setTransformOriginPoint(QPointF(saved_origin[0], saved_origin[1]))
+                            elif rot != 0.0:
+                                item.setTransformOriginPoint(item.boundingRect().center())
+                            item.setScaleXY(scale_x, scale_y)
+                            item.setPos(x, y)
+                            item.setRotation(rot)
+                            item.setZValue(item_data.get("z", self.z_general))
+                            if item_data.get("z", 0) > self.z_general:
+                                self.z_general = item_data["z"]
+                            self.scene.addItem(item)
+                    else:
+                        pw = item_data.get("pixmap_w")
+                        ph = item_data.get("pixmap_h")
+                        init_pm = (
+                            QPixmap(int(pw), int(ph))
+                            if t == "brush"
+                            and isinstance(pw, (int, float))
+                            and isinstance(ph, (int, float))
+                            and pw > 0
+                            and ph > 0
+                            else QPixmap()
+                        )
+                        item = MovablePixmapItem(init_pm, item_type=t)
+                        item.color = qcolor
+                        item.filled = item_data.get("filled", False)
+                        item.border_width = item_data.get("border_width", 3)
+                        if "drawing_points" in item_data:
+                            item.drawing_points = [tuple(p) for p in item_data["drawing_points"]]
+                        item.redraw()
+                        if isinstance(saved_origin, list) and len(saved_origin) == 2:
+                            item.setTransformOriginPoint(QPointF(saved_origin[0], saved_origin[1]))
+                        elif rot != 0.0:
+                            item.setTransformOriginPoint(item.boundingRect().center())
+                        item.setScaleXY(scale_x, scale_y)
+                        item.setPos(x, y)
+                        item.setRotation(rot)
+                        item.setZValue(item_data.get("z", self.z_general))
+                        if item_data.get("z", 0) > self.z_general:
+                            self.z_general = item_data["z"]
+                        self.scene.addItem(item)
+            self.refresh_search_if_active()
+            return True
+        except Exception:
+            logger.error("Failed to restore state", exc_info=True)
+            if raise_on_error:
+                raise
+            return False
+
+    def edit_pdf(self):
+        if not self.doc:
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Edit PDF",
+            "Convert all text and images in the current PDF into editable elements? "
+            "(This cannot be easily undone until saved/reloaded without saving)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self.save_to_history()
+        dpi_y = float(self.logicalDpiY()) if hasattr(self, "logicalDpiY") and self.logicalDpiY() > 0 else 96.0
+        text_scale_factor = PDF_ZOOM / (dpi_y / 72.0)
+
+        with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+            for page_num in range(len(temp_doc)):
+                if page_num >= len(self.page_rects):
+                    continue
+                page = temp_doc[page_num]
+                rect_info = self.page_rects[page_num]
+                start_y = rect_info["start_y"]
+                page_rot = page.rotation % 360
+                rot_mat = page.rotation_matrix if page_rot != 0 else None
+
+                # Extract texts
+                text_data = page.get_text("dict")
+                for block in text_data.get("blocks", []):
+                    if block.get("type") == 0:  # Text block
+                        for line in block.get("lines", []):
+                            for span in line.get("spans", []):
+                                text = span.get("text", "").strip()
+                                if not text:
+                                    continue
+
+                                raw_bbox = fitz.Rect(span["bbox"])
+                                vis_bbox = raw_bbox * rot_mat if rot_mat is not None else raw_bbox
+                                font_size = span["size"]
+                                color_int = span["color"]
+
+                                b = color_int & 255
+                                g = (color_int >> 8) & 255
+                                r = (color_int >> 16) & 255
+
+                                page.add_redact_annot(raw_bbox, cross_out=False, fill=None)
+
+                                item = MovableTextItem(text, font_size=font_size)
+                                item.setDefaultTextColor(QColor(r, g, b))
+
+                                scene_x = vis_bbox.x0 * PDF_ZOOM
+                                scene_y = start_y + vis_bbox.y0 * PDF_ZOOM
+                                item.setPos(scene_x, scene_y)
+
+                                item.setScale(text_scale_factor)
+                                self.z_general += 0.01
+                                item.setZValue(self.z_general)
+                                self.scene.addItem(item)
+
+                # Extract images (handle all placements of each xref + fallback via fitz.Pixmap)
+                seen_xrefs = set()
+                for img_info in page.get_images(full=True):
+                    xref = img_info[0]
+                    if xref in seen_xrefs:
+                        continue
+                    seen_xrefs.add(xref)
+                    rects = page.get_image_rects(xref)
+                    if not rects:
+                        continue
+
+                    qimg = QImage()
+                    loaded = False
+                    try:
+                        base_image = temp_doc.extract_image(xref)
+                    except Exception:
+                        base_image = None
+                    if base_image and base_image.get("image"):
+                        ba = QByteArray(base_image["image"])
+                        loaded = qimg.loadFromData(ba)
+
+                    if not loaded or qimg.isNull():
+                        try:
+                            fitz_pix = fitz.Pixmap(temp_doc, xref)
+                            if (
+                                fitz_pix.n - fitz_pix.alpha not in (3,)
+                                or fitz_pix.colorspace is None
+                                or fitz_pix.colorspace.n != 3
+                            ):
+                                fitz_pix = fitz.Pixmap(fitz.csRGB, fitz_pix)
+                            fmt = QImage.Format.Format_RGBA8888 if fitz_pix.alpha else QImage.Format.Format_RGB888
+                            qimg = QImage(
+                                fitz_pix.samples, fitz_pix.width, fitz_pix.height, fitz_pix.stride, fmt
+                            ).copy()
+                        except Exception as img_err:
+                            logger.warning(f"Skipping unsupported PDF image xref {xref}: {img_err}")
+                            continue
+
+                    base_pixmap = QPixmap.fromImage(qimg)
+                    if base_pixmap.isNull() or base_pixmap.width() <= 0 or base_pixmap.height() <= 0:
+                        continue
+                    if page_rot != 0:
+                        base_pixmap = base_pixmap.transformed(
+                            QTransform().rotate(page_rot),
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                        if base_pixmap.isNull() or base_pixmap.width() <= 0 or base_pixmap.height() <= 0:
+                            continue
+
+                    for raw_bbox in rects:
+                        raw_rect = fitz.Rect(raw_bbox)
+                        vis_bbox = raw_rect * rot_mat if rot_mat is not None else raw_rect
+                        if vis_bbox.width <= 0 or vis_bbox.height <= 0:
+                            continue
+                        page.add_redact_annot(raw_rect, cross_out=False, fill=None)
+                        item = MovablePixmapItem(QPixmap(base_pixmap), item_type="image")
+
+                        scene_x = vis_bbox.x0 * PDF_ZOOM
+                        scene_y = start_y + vis_bbox.y0 * PDF_ZOOM
+                        item.setPos(scene_x, scene_y)
+
+                        scale_x = vis_bbox.width * PDF_ZOOM / base_pixmap.width()
+                        scale_y = vis_bbox.height * PDF_ZOOM / base_pixmap.height()
+                        item.setScaleXY(scale_x, scale_y)
+                        self.z_general += 0.01
+                        item.setZValue(self.z_general)
+                        self.scene.addItem(item)
+
+                # Apply redactions for text and images first so they aren't captured in the vector graphic pixmaps
+                page.apply_redactions(images=2)
+
+                # Extract vector graphics (paths)
+                drawings = page.get_drawings()
+                if drawings:
+                    valid_rects = []
+                    page_area = page.rect.get_area()
+                    for d in drawings:
+                        r = fitz.Rect(d["rect"])
+                        if not r.is_empty and r.get_area() < page_area * 0.5:
+                            valid_rects.append(r)
+
+                    merged = True
+                    while merged:
+                        merged = False
+                        new_rects = []
+                        while valid_rects:
+                            r1 = valid_rects.pop(0)
+                            merged_r1 = False
+                            for i, r2 in enumerate(new_rects):
+                                r2_exp = fitz.Rect(r2.x0 - 2, r2.y0 - 2, r2.x1 + 2, r2.y1 + 2)
+                                if r1.intersects(r2_exp):
+                                    new_rects[i] = r2 | r1
+                                    merged_r1 = True
+                                    merged = True
+                                    break
+                            if not merged_r1:
+                                new_rects.append(r1)
+                        valid_rects = new_rects
+
+                    mat = fitz.Matrix(PDF_ZOOM, PDF_ZOOM)
+                    for raw_bbox in valid_rects:
+                        vis_bbox = raw_bbox * rot_mat if rot_mat is not None else raw_bbox
+                        clip_rect = vis_bbox & page.rect
+                        if clip_rect.is_empty or clip_rect.width <= 0 or clip_rect.height <= 0:
+                            continue
+                        pix = page.get_pixmap(matrix=mat, clip=clip_rect, alpha=True, annots=False)
+                        if pix.width > 0 and pix.height > 0:
+                            img = QImage(
+                                pix.samples,
+                                pix.width,
+                                pix.height,
+                                pix.stride,
+                                QImage.Format.Format_RGBA8888 if pix.alpha else QImage.Format.Format_RGB888,
+                            ).copy()
+                            pixmap = QPixmap.fromImage(img)
+                            item = MovablePixmapItem(pixmap, item_type="image")
+
+                            scene_x = clip_rect.x0 * PDF_ZOOM
+                            scene_y = start_y + clip_rect.y0 * PDF_ZOOM
+                            item.setPos(scene_x, scene_y)
+                            item.setScale(1.0)
+                            self.z_general += 0.01
+                            item.setZValue(self.z_general)
+                            self.scene.addItem(item)
+
+                            page.add_redact_annot(raw_bbox, cross_out=False, fill=None)
+
+                page.apply_redactions(images=2)
+            new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
+
+        self._close_doc()
+        self.original_pdf_bytes = new_bytes
+        self.doc = fitz.open("pdf", self.original_pdf_bytes)
+        self.pages_modified = True
+        self.refresh_pdf_page_pixmaps(invalidate=True)
+        self.refresh_search_if_active()
+
+    def _reset_history_coalesce(self):
+        self._history_coalesce_key = None
+
+    def _capture_history_snapshot(self):
+        return {
+            "items_json": self.get_state(),
+            "pdf_bytes": self.original_pdf_bytes,
+            "z_highlight": self.z_highlight,
+            "z_general": self.z_general,
+            "z_comment": self.z_comment,
+            "pages_modified": bool(getattr(self, "pages_modified", False)),
+        }
+
+    def _commit_history_snapshot(self, state):
+        self._history_coalesce_timer.stop()
+        self._history_coalesce_key = None
+        self.undo_stack.append(state)
+        if len(self.undo_stack) > self.max_history:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+        self.update_undo_redo_buttons()
+
+    def _save_history_coalesced(self, key):
+        if not self._history_coalesce_timer.isActive() or self._history_coalesce_key != key:
+            self._commit_history_snapshot(self._capture_history_snapshot())
+            self._history_coalesce_key = key
+        self._history_coalesce_timer.start()
+
+    def save_to_history(self):
+        # Capture current state BEFORE it is modified by an action.
+        self._commit_history_snapshot(self._capture_history_snapshot())
+
+    def update_undo_redo_buttons(self):
+        undo_count = len(self.undo_stack)
+        redo_count = len(self.redo_stack)
+
+        self.btn_undo.setText(f"⏪ Undo ({undo_count})" if undo_count > 0 else "⏪ Undo")
+        self.btn_undo.setEnabled(undo_count > 0)
+
+        self.btn_redo.setText(f"⏩ Redo ({redo_count})" if redo_count > 0 else "⏩ Redo")
+        self.btn_redo.setEnabled(redo_count > 0)
+
+    def undo(self):
+        if not self.undo_stack:
+            return
+        self._history_coalesce_timer.stop()
+        self._history_coalesce_key = None
+
+        # Save CURRENT state to redo stack
+        current_state = self._capture_history_snapshot()
+        self.redo_stack.append(current_state)
+
+        # Restore state from undo stack
+        prev_state = self.undo_stack.pop()
+        self._apply_history_state(prev_state)
+        self.update_undo_redo_buttons()
+
+    def redo(self):
+        if not self.redo_stack:
+            return
+        self._history_coalesce_timer.stop()
+        self._history_coalesce_key = None
+
+        # Save CURRENT state to undo stack
+        current_state = self._capture_history_snapshot()
+        self.undo_stack.append(current_state)
+
+        # Restore state from redo stack
+        next_state = self.redo_stack.pop()
+        self._apply_history_state(next_state)
+        self.update_undo_redo_buttons()
+
+    def _apply_history_state(self, state):
+        self.cancel_active_tool()
+        self.z_highlight = state["z_highlight"]
+        self.z_general = state["z_general"]
+        self.z_comment = state["z_comment"]
+        if "pages_modified" in state:
+            self.pages_modified = bool(state["pages_modified"])
+
+        if state["pdf_bytes"] != self.original_pdf_bytes:
+            self._close_doc()
+            self.original_pdf_bytes = state["pdf_bytes"]
+            self.doc = fitz.open("pdf", self.original_pdf_bytes)
+            self.load_pdf(refresh_search=False)
+        else:
+            # Clear annotation items safely while keeping PDF backgrounds and search highlights
+            for item in list(self.scene.items()):
+                if (
+                    item not in self.pdf_bg_items
+                    and item != self.ghost_item
+                    and item != self.highlight_preview_item
+                    and not isinstance(item, SearchHighlightItem)
+                ):
+                    if isinstance(item, HighlightItem):
+                        self._safe_remove_scene_item(item.comment_box)
+                        self._safe_remove_scene_item(item.comment_line)
+                    self._safe_remove_scene_item(item)
+
+        self.restore_state(state["items_json"])

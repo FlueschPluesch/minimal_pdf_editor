@@ -6,11 +6,13 @@ import tempfile
 import unittest
 from unittest import mock
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+import _env_isolation
+
+REPO_ROOT = _env_isolation.PROJECT_ROOT
 
 import pymupdf as fitz
 from PyQt6.QtCore import QRectF, QSettings, Qt
@@ -18,6 +20,9 @@ from PyQt6.QtGui import QColor, QImage, QPixmap
 from PyQt6.QtPrintSupport import QPrinter
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
 
+_env_isolation.configure_isolated_qsettings()
+
+import editor.runtime as editor_runtime
 import main as editor_main
 import updater
 
@@ -95,6 +100,7 @@ class EditorTestBase(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         QSettings.setDefaultFormat(cls._orig_default_fmt)
+        _env_isolation.configure_isolated_qsettings()
         cls._settings_dir.cleanup()
 
     def setUp(self):
@@ -584,6 +590,8 @@ class TestPrintSessionCliFilenamesAndOs(EditorTestBase):
 
         tmp_log = os.path.join(self.tmpdir.name, "utf8_log.txt")
         old_log_path = editor_main.LOG_PATH
+        old_runtime_log_path = editor_runtime.LOG_PATH
+        old_last_configured = editor_runtime._LAST_CONFIGURED_LOG_PATH
         old_handlers = list(logging.getLogger().handlers)
         try:
             editor_main.configure_logging(tmp_log)
@@ -606,6 +614,8 @@ class TestPrintSessionCliFilenamesAndOs(EditorTestBase):
             for h in old_handlers:
                 root.addHandler(h)
             editor_main.LOG_PATH = old_log_path
+            editor_runtime.LOG_PATH = old_runtime_log_path
+            editor_runtime._LAST_CONFIGURED_LOG_PATH = old_last_configured
 
     def test_os_registration_safety_and_desktop_escaping(self):
         """IO-14 & IO-20: Desktop Entry escaping, Windows non-frozen skips Applications\\python.exe, first_run retry."""

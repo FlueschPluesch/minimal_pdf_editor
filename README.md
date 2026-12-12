@@ -20,6 +20,17 @@ A fully standalone, cross-platform PDF Editor application written in Python and 
 - **Check for Updates & Graphical Windows Auto-Updater:** Check directly from the Settings menu (`⚙️ → Check for Updates`) for newer GitHub releases, view current vs. latest release details and release notes, open GitHub in your browser, or (on Windows) update directly with a live 4-step graphical progress window that closes the app, downloads and verifies the new `.exe`, replaces it safely with automatic rollback protection, and restarts with your previous PDF content and complete editing state restored.
 - **Crisp Zoom- & DPI-Aware Rendering:** Native PyMuPDF rendering matched to your current zoom level and display DPI scaling keeps text and vector content sharp on Windows 10/11 High-DPI displays.
 
+## Project Structure & Architecture Guidelines
+
+The codebase is modularized by responsibility, with a standing project goal that **no Python source or test file exceeds 1000 lines** (automatically checked in CI via `tests/test_architecture.py`):
+
+- `main.py`: Thin application entry point, Windows bundled DLL bootstrap, CLI startup orchestration, and backward-compatible public facade.
+- `editor/`: Core PDF editor package split into focused modules (`constants.py`, `runtime.py`, `pdf_fonts.py`, `text_highlight_items.py`, `pixmap_items.py`, `widgets.py`, `ui_setup.py`, `selection_mixin.py`, `tools_mixin.py`, `document_mixin.py`, `state_history_mixin.py`, `export_print_mixin.py`, `search_mixin.py`, `window.py`).
+- `updater/`: Self-updater package split into focused modules (`constants.py`, `github_client.py`, `process_utils.py`, `download_replace.py`, `session_store.py`, `check_dialog.py`, `launcher.py`, `auto_update_worker.py`, `auto_update_window.py`).
+- `tests/`: Automated unit, UI, security, and architecture test suite (`test_editor.py`, `test_updater_*.py`, `test_architecture.py`).
+
+When contributing new features or tests, keep modules cohesive and well below the 1000-line ceiling by extracting dedicated submodules whenever a module grows too large.
+
 ## Requirements
 
 The app runs on Python 3.10+ and uses pinned dependencies in `requirements.txt`:
