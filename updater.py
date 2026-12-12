@@ -1,12 +1,15 @@
 import hashlib
 import http.client
+import inspect
 import json
 import logging
 import os
 import platform
 import re
 import shutil
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,11 +18,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 import webbrowser
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-import fitz
+import pymupdf as fitz
 from PyQt6.QtCore import QEventLoop, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPalette
 from PyQt6.QtWidgets import (
@@ -39,6 +43,7 @@ from PyQt6.QtWidgets import (
 
 logger = logging.getLogger(__name__)
 _detached_threads = set()
+_app_quit_hooked = weakref.WeakSet()
 
 GITHUB_REPO_OWNER = "FlueschPluesch"
 GITHUB_REPO_NAME = "minimal_pdf_editor"
@@ -47,16 +52,65 @@ GITHUB_RELEASES_URL = f"{GITHUB_REPO_URL}/releases"
 GITHUB_LATEST_RELEASE_API = (
     f"https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/latest"
 )
-DEFAULT_APP_VERSION = "V2.6.0"
+
+
+def _load_default_app_version() -> str:
+    """Read default app version from version.json as single source of truth."""
+    try:
+        base_dir = getattr(sys, "_MEIPASS", os.path.abspath(os.path.dirname(__file__)))
+        version_path = os.path.join(base_dir, "version.json")
+        if os.path.isfile(version_path):
+            with open(version_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                v = data.get("version")
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    except Exception:
+        pass
+    return "V2.6.0"
+
+
+DEFAULT_APP_VERSION = _load_default_app_version()
 PREFERRED_WINDOWS_ASSET_NAME = "Minimal_PDF_Editor.exe"
+
+MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB ceiling for release API JSON
+MAX_CHECKSUM_RESPONSE_BYTES = 64 * 1024  # 64 KB ceiling for companion .sha256 file
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MB hard ceiling for downloaded executable
 
 ALLOWED_GITHUB_HOSTS = {
     "github.com",
     "www.github.com",
+    "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "github-releases.githubusercontent.com",
 }
+
+
+def _wait_for_detached_threads(timeout_ms: int = 3000) -> None:
+    """Best-effort graceful drain of background QThreads before QApplication teardown."""
+    for t in list(_detached_threads):
+        try:
+            if hasattr(t, "request_cancel"):
+                t.request_cancel()
+            if t.isRunning():
+                t.wait(timeout_ms)
+        except RuntimeError:
+            _detached_threads.discard(t)
+
+
+def _ensure_app_quit_cleanup() -> None:
+    """Attach a one-time aboutToQuit handler to drain detached worker threads cleanly."""
+    app = QApplication.instance()
+    if app is None:
+        return
+    try:
+        if app not in _app_quit_hooked:
+            _app_quit_hooked.add(app)
+            app.aboutToQuit.connect(_wait_for_detached_threads)
+    except TypeError:
+        pass
 
 DIALOG_DARK_STYLESHEET = """
     QDialog {
@@ -165,7 +219,7 @@ class ReleaseInfo:
     windows_asset_size: Optional[int]
     windows_asset_sha256: Optional[str]
     is_update_available: bool
-    comparison: int  # 1: latest > current, 0: equal, -1: current > latest
+    comparison: Optional[int]  # 1: latest > current, 0: equal, -1: current > latest, None: unparseable
 
 
 # ---------------------------------------------------------------------------
@@ -195,9 +249,14 @@ def parse_version(version_str: Optional[str]):
     if pre is None:
         return (tuple(nums), 1, ())
 
+    # SemVer 2.0.0: dot-separated prerelease identifiers (hyphens are valid inside an identifier)
+    pre_tokens = pre.split(".")
+    if any(token == "" for token in pre_tokens):
+        return None
+
     pre_parts = []
-    for token in re.split(r"[.-]", pre):
-        if token.isdigit():
+    for token in pre_tokens:
+        if token.isascii() and token.isdigit():
             # Numeric identifiers have lower precedence than non-numeric in SemVer
             pre_parts.append((0, int(token), ""))
         else:
@@ -205,19 +264,20 @@ def parse_version(version_str: Optional[str]):
     return (tuple(nums), 0, tuple(pre_parts))
 
 
-def compare_versions(current_version: Optional[str], latest_version: Optional[str]) -> int:
+def compare_versions(current_version: Optional[str], latest_version: Optional[str]) -> Optional[int]:
     """Compare current_version against latest_version.
 
     Returns:
          1 if latest_version is newer than current_version
          0 if they are considered equal
         -1 if current_version is newer than latest_version
+      None if latest_version cannot be reliably parsed/compared against a parseable current_version
     """
     cur_raw = (current_version or "").strip()
     lat_raw = (latest_version or "").strip()
 
     if not lat_raw:
-        return 0
+        return None
     if not cur_raw or cur_raw.lower() == "unknown":
         return 1
 
@@ -234,7 +294,7 @@ def compare_versions(current_version: Optional[str], latest_version: Optional[st
     if lat_parsed is not None and cur_parsed is None:
         return 1
     if cur_parsed is not None and lat_parsed is None:
-        return 0
+        return None
 
     return 0 if cur_raw.lower() == lat_raw.lower() else 1
 
@@ -255,8 +315,11 @@ def format_bytes(num_bytes: Optional[int]) -> str:
 def is_safe_github_url(url: Optional[str], allow_insecure_local: bool = False) -> bool:
     if not url or not isinstance(url, str):
         return False
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        return False
     try:
-        parsed = urllib.parse.urlparse(url.strip())
+        parsed = urllib.parse.urlparse(cleaned)
     except Exception:
         return False
     host = (parsed.hostname or "").lower()
@@ -264,7 +327,24 @@ def is_safe_github_url(url: Optional[str], allow_insecure_local: bool = False) -
         return True
     if parsed.scheme != "https":
         return False
-    return host in ALLOWED_GITHUB_HOSTS or host.endswith(".githubusercontent.com")
+    if host not in ALLOWED_GITHUB_HOSTS:
+        return False
+
+    path = parsed.path or ""
+    if ".." in path.split("/"):
+        return False
+
+    if host in ("github.com", "www.github.com"):
+        expected_repo = f"/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}".lower()
+        path_lower = path.lower()
+        return path_lower == expected_repo or path_lower.startswith(expected_repo + "/")
+
+    if host == "api.github.com":
+        expected_api = f"/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}".lower()
+        path_lower = path.lower()
+        return path_lower == expected_api or path_lower.startswith(expected_api + "/")
+
+    return True
 
 
 def open_url_in_browser(url: str) -> bool:
@@ -285,6 +365,89 @@ def open_url_in_browser(url: str) -> bool:
 # GitHub Release Client
 # ---------------------------------------------------------------------------
 
+_DISALLOWED_FALLBACK_EXE_TOKENS = ("arm64", "x86", "32bit", "uninst")
+
+
+def _parse_sha256_text(text: str, asset_name: Optional[str] = None) -> Optional[str]:
+    """Parse a 64-hex SHA-256 digest from a checksum file (matching asset_name when present)."""
+    if not text or not isinstance(text, str):
+        return None
+    target_lower = os.path.basename(asset_name).lower() if asset_name else None
+    all_hashes = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^(?:sha256:)?([0-9a-fA-F]{64})(?:[\s*]+(.+))?$", line)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        fname = (m.group(2) or "").strip()
+        if target_lower and fname:
+            if os.path.basename(fname.lstrip("*")).lower() == target_lower:
+                return digest
+        all_hashes.append((digest, fname))
+    if len(all_hashes) == 1 and (not all_hashes[0][1] or not target_lower):
+        return all_hashes[0][0]
+    return None
+
+
+def _fetch_companion_sha256(
+    checksum_url: str,
+    asset_name: str,
+    timeout: int = 15,
+    allow_insecure_local: bool = False,
+) -> Optional[str]:
+    """Download and parse a companion .sha256 / SHA256SUMS release asset safely."""
+    if not is_safe_github_url(checksum_url, allow_insecure_local=allow_insecure_local):
+        return None
+    req = urllib.request.Request(
+        checksum_url,
+        headers={"User-Agent": "MinimalPDFEditor-Updater"},
+    )
+    opener = urllib.request.build_opener(
+        _SafeRedirectHandler(allow_insecure_local=allow_insecure_local)
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+            if final_url and not is_safe_github_url(
+                final_url, allow_insecure_local=allow_insecure_local
+            ):
+                return None
+            raw = resp.read(MAX_CHECKSUM_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_CHECKSUM_RESPONSE_BYTES:
+                return None
+            text = raw.decode("utf-8", errors="replace")
+            return _parse_sha256_text(text, asset_name=asset_name)
+    except Exception as e:
+        logger.warning(f"Could not fetch companion SHA-256 checksum from {checksum_url}: {e}")
+        return None
+
+
+def _find_companion_checksum_url(
+    assets: list, exe_name: str, allow_insecure_local: bool = False
+) -> Optional[str]:
+    if not isinstance(assets, list) or not exe_name:
+        return None
+    exe_lower = exe_name.lower()
+    exact_names = {f"{exe_lower}.sha256", f"{exe_lower}.sha256sum"}
+    generic_names = {"sha256sums", "sha256sums.txt", "checksums.sha256", "checksums.txt"}
+    fallback_url = None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip().lower()
+        url = str(asset.get("browser_download_url") or "").strip()
+        if not name or not is_safe_github_url(url, allow_insecure_local=allow_insecure_local):
+            continue
+        if name in exact_names:
+            return url
+        if name in generic_names and fallback_url is None:
+            fallback_url = url
+    return fallback_url
+
+
 def select_windows_exe_asset(assets: list, allow_insecure_local: bool = False) -> Optional[dict]:
     if not isinstance(assets, list):
         return None
@@ -293,8 +456,8 @@ def select_windows_exe_asset(assets: list, allow_insecure_local: bool = False) -
     for asset in assets:
         if not isinstance(asset, dict):
             continue
-        name = str(asset.get("name") or "")
-        url = str(asset.get("browser_download_url") or "")
+        name = str(asset.get("name") or "").strip()
+        url = str(asset.get("browser_download_url") or "").strip()
         if not name.lower().endswith(".exe"):
             continue
         if not is_safe_github_url(url, allow_insecure_local=allow_insecure_local):
@@ -308,7 +471,11 @@ def select_windows_exe_asset(assets: list, allow_insecure_local: bool = False) -
                 sha256_hex = candidate_hex
 
         size_val = asset.get("size")
-        size_int = int(size_val) if isinstance(size_val, int) and size_val >= 0 else None
+        size_int = (
+            int(size_val)
+            if isinstance(size_val, int) and not isinstance(size_val, bool) and size_val >= 0
+            else None
+        )
 
         candidates.append(
             {
@@ -322,10 +489,32 @@ def select_windows_exe_asset(assets: list, allow_insecure_local: bool = False) -
     if not candidates:
         return None
 
+    chosen = None
     for c in candidates:
         if c["name"].lower() == PREFERRED_WINDOWS_ASSET_NAME.lower():
-            return c
-    return candidates[0]
+            chosen = c
+            break
+
+    if chosen is None:
+        # Only fall back to clearly named Minimal_PDF_Editor Windows x64/generic executables
+        for c in candidates:
+            low = c["name"].lower()
+            if low.startswith("minimal_pdf_editor") and not any(
+                tok in low for tok in _DISALLOWED_FALLBACK_EXE_TOKENS
+            ):
+                chosen = c
+                break
+
+    if chosen is None:
+        return None
+
+    if chosen["sha256"] is None:
+        chosen["sha256_url"] = _find_companion_checksum_url(
+            assets, chosen["name"], allow_insecure_local=allow_insecure_local
+        )
+    else:
+        chosen["sha256_url"] = None
+    return chosen
 
 
 def fetch_latest_release(
@@ -334,6 +523,9 @@ def fetch_latest_release(
     timeout: int = 15,
     allow_insecure_local: bool = False,
 ) -> ReleaseInfo:
+    if not is_safe_github_url(api_url, allow_insecure_local=allow_insecure_local):
+        raise UpdateCheckError(f"Blocked unsafe GitHub API URL: {api_url}")
+
     req = urllib.request.Request(
         api_url,
         headers={
@@ -341,16 +533,45 @@ def fetch_latest_release(
             "User-Agent": f"MinimalPDFEditor/{current_version or 'unknown'}",
         },
     )
+    opener = urllib.request.build_opener(
+        _SafeRedirectHandler(allow_insecure_local=allow_insecure_local)
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+            if final_url and not is_safe_github_url(
+                final_url, allow_insecure_local=allow_insecure_local
+            ):
+                raise UpdateCheckError(f"Blocked insecure redirect to: {final_url}")
+            raw_bytes = resp.read(MAX_API_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_API_RESPONSE_BYTES:
+                raise UpdateCheckError("GitHub API response exceeded maximum allowed size.")
+            raw = raw_bytes.decode("utf-8", errors="replace")
             data = json.loads(raw)
+    except UpdateStepError as e:
+        raise UpdateCheckError(str(e)) from e
     except urllib.error.HTTPError as e:
         if e.code == 404:
             raise UpdateCheckError("No published releases were found on GitHub.") from e
-        if e.code in (403, 429):
+        if e.code == 429:
             raise UpdateCheckError(
                 "GitHub API rate limit exceeded. Please try again later or check GitHub directly."
+            ) from e
+        if e.code == 403:
+            headers = getattr(e, "headers", None) or {}
+            remaining = str(headers.get("X-RateLimit-Remaining", "")).strip()
+            retry_after = headers.get("Retry-After")
+            err_body = ""
+            try:
+                err_body = e.read(4096).decode("utf-8", errors="replace").lower()
+            except Exception:
+                pass
+            if remaining == "0" or retry_after or "rate limit" in err_body:
+                raise UpdateCheckError(
+                    "GitHub API rate limit exceeded. Please try again later or check GitHub directly."
+                ) from e
+            raise UpdateCheckError(
+                "Access to GitHub API was forbidden (HTTP 403). Check proxy/network settings or visit GitHub directly."
             ) from e
         raise UpdateCheckError(f"GitHub returned HTTP error {e.code}.") from e
     except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
@@ -377,6 +598,13 @@ def fetch_latest_release(
     win_asset = select_windows_exe_asset(
         data.get("assets") or [], allow_insecure_local=allow_insecure_local
     )
+    if win_asset and not win_asset["sha256"] and win_asset.get("sha256_url"):
+        win_asset["sha256"] = _fetch_companion_sha256(
+            win_asset["sha256_url"],
+            win_asset["name"],
+            timeout=timeout,
+            allow_insecure_local=allow_insecure_local,
+        )
 
     comparison = compare_versions(current_version, tag_name)
     return ReleaseInfo(
@@ -389,18 +617,118 @@ def fetch_latest_release(
         windows_download_url=win_asset["download_url"] if win_asset else None,
         windows_asset_size=win_asset["size"] if win_asset else None,
         windows_asset_sha256=win_asset["sha256"] if win_asset else None,
-        is_update_available=(comparison > 0),
+        is_update_available=(comparison == 1),
         comparison=comparison,
     )
 
 
 # ---------------------------------------------------------------------------
-# Process, Environment & File Replacement Helpers
+# Process, Environment, Safe Path Validation & File Replacement Helpers
 # ---------------------------------------------------------------------------
+
+def _is_reparse_or_link(path: str) -> bool:
+    """Return True if path is a symlink or (on Windows) an NTFS junction."""
+    if not path:
+        return False
+    try:
+        if os.path.islink(path):
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None and isjunction(path):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def get_updater_base_dir() -> str:
+    """Return base temp directory for updater runs, respecting TEMP/TMP/TMPDIR env vars."""
+    if sys.platform == "win32":
+        temp_root = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
+    else:
+        temp_root = (
+            os.environ.get("TMPDIR")
+            or os.environ.get("TEMP")
+            or os.environ.get("TMP")
+            or tempfile.gettempdir()
+        )
+    return os.path.join(temp_root, "MinimalPDFEditor_Updater")
+
+
+def get_app_local_data_dir(create: bool = True) -> str:
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    path = os.path.join(base, "MinimalPDFEditor")
+    if create:
+        os.makedirs(path, exist_ok=True)
+    return path
+
+
+def get_update_sessions_base_dir() -> str:
+    """Return base directory for persisted update sessions (respecting LOCALAPPDATA)."""
+    return os.path.join(get_app_local_data_dir(create=False), "update_sessions")
+
+
+def _is_direct_safe_child_dir(path: str, base_dir: str, required_prefix: str) -> bool:
+    if not path or not isinstance(path, str) or "\x00" in path:
+        return False
+    try:
+        raw_abs = os.path.abspath(path)
+        if _is_reparse_or_link(base_dir) or _is_reparse_or_link(raw_abs):
+            return False
+        if os.path.lexists(raw_abs) and not os.path.isdir(raw_abs):
+            return False
+        base_real = os.path.normcase(os.path.realpath(base_dir))
+        cand_real = os.path.normcase(os.path.realpath(raw_abs))
+        parent_real = os.path.dirname(cand_real)
+        if parent_real != base_real:
+            return False
+        base_name = os.path.basename(cand_real)
+        raw_name = os.path.basename(os.path.normpath(raw_abs))
+        if not base_name.startswith(required_prefix) or not raw_name.startswith(required_prefix):
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def is_safe_updater_run_dir(path: str) -> bool:
+    """Validate that path is a non-link direct run_* child directory under MinimalPDFEditor_Updater."""
+    return _is_direct_safe_child_dir(path, get_updater_base_dir(), "run_")
+
+
+def is_safe_update_session_dir(path: str) -> bool:
+    """Validate that path is a non-link direct session_* child directory under update_sessions."""
+    return _is_direct_safe_child_dir(path, get_update_sessions_base_dir(), "session_")
+
+
+def is_safe_update_ack_path(path: str) -> bool:
+    """Validate that path is a non-link simple filename directly inside a safe updater run_* dir."""
+    if not path or not isinstance(path, str) or "\x00" in path:
+        return False
+    try:
+        raw_abs = os.path.abspath(path)
+        if _is_reparse_or_link(raw_abs):
+            return False
+        if os.path.lexists(raw_abs) and os.path.isdir(raw_abs):
+            return False
+        norm = os.path.normpath(raw_abs)
+        parent = os.path.dirname(norm)
+        name = os.path.basename(norm)
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            return False
+        return is_safe_updater_run_dir(parent)
+    except OSError:
+        return False
+
 
 def _is_path_inside_dir(candidate_path: str, base_dir_norm: str) -> bool:
     try:
-        cand_norm = os.path.normcase(os.path.abspath(candidate_path))
+        cand_norm = os.path.normcase(os.path.realpath(candidate_path))
     except Exception:
         return False
     return cand_norm == base_dir_norm or cand_norm.startswith(base_dir_norm + os.sep)
@@ -417,11 +745,14 @@ def get_clean_subprocess_env() -> dict:
 
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
-        meipass_norm = os.path.normcase(os.path.abspath(meipass))
+        meipass_norm = os.path.normcase(os.path.realpath(meipass))
         meipass_scoped_vars = {
             "QT_PLUGIN_PATH",
             "QML2_IMPORT_PATH",
+            "QML_IMPORT_PATH",
             "QT_QPA_PLATFORM_PLUGIN_PATH",
+            "QT_QPA_FONTDIR",
+            "SSL_CERT_FILE",
             "TCL_LIBRARY",
             "TK_LIBRARY",
             "PYTHONHOME",
@@ -450,6 +781,52 @@ def get_clean_subprocess_env() -> dict:
                 env[key] = os.pathsep.join(filtered)
 
     return env
+
+
+def get_process_creation_time(pid: int) -> Optional[int]:
+    """Return 64-bit Windows FILETIME process creation timestamp, or None if unavailable."""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            creation = wintypes.FILETIME()
+            exit_t = wintypes.FILETIME()
+            kernel_t = wintypes.FILETIME()
+            user_t = wintypes.FILETIME()
+            if kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_t),
+                ctypes.byref(kernel_t),
+                ctypes.byref(user_t),
+            ):
+                return (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+            return None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
 
 
 def get_process_image_path(pid: int) -> Optional[str]:
@@ -496,11 +873,25 @@ def get_pids_to_wait_for(target_exe: str) -> list:
         ppid = os.getppid()
         if ppid and ppid != os.getpid():
             parent_img = get_process_image_path(ppid)
-            if parent_img and os.path.normcase(os.path.abspath(parent_img)) == os.path.normcase(
-                os.path.abspath(target_exe)
+            if parent_img and os.path.normcase(os.path.realpath(parent_img)) == os.path.normcase(
+                os.path.realpath(target_exe)
             ):
                 pids.append(ppid)
     return pids
+
+
+def get_pid_identities_to_wait_for(target_exe: str) -> list:
+    """Return PID identity dicts with creation timestamps and image paths to prevent PID reuse."""
+    identities = []
+    for pid in get_pids_to_wait_for(target_exe):
+        identities.append(
+            {
+                "pid": pid,
+                "create_time": get_process_creation_time(pid),
+                "image_path": get_process_image_path(pid) or os.path.abspath(target_exe),
+            }
+        )
+    return identities
 
 
 def is_process_alive(pid: int) -> bool:
@@ -570,6 +961,32 @@ def is_file_writable_unlocked(file_path: str) -> bool:
         return False
 
 
+def _is_tracked_process_still_alive(entry: dict) -> bool:
+    """Check if a tracked PID (optionally with creation time & image path) is still the same process."""
+    pid = entry["pid"]
+    if not is_process_alive(pid):
+        return False
+
+    expected_ct = entry.get("create_time")
+    if expected_ct is not None and sys.platform == "win32":
+        cur_ct = get_process_creation_time(pid)
+        # If cur_ct is None (e.g. ERROR_ACCESS_DENIED on recycled elevated/SYSTEM PID or just exited)
+        # or does not match the recorded creation time, the original process has exited.
+        if cur_ct is None or cur_ct != expected_ct:
+            return False
+
+    expected_img = entry.get("image_path")
+    if expected_img and sys.platform == "win32":
+        cur_img = get_process_image_path(pid)
+        if cur_img is not None:
+            if os.path.normcase(os.path.realpath(cur_img)) != os.path.normcase(
+                os.path.realpath(expected_img)
+            ):
+                return False
+
+    return True
+
+
 def wait_for_pids_to_exit(
     pids: list,
     target_exe: Optional[str] = None,
@@ -578,9 +995,23 @@ def wait_for_pids_to_exit(
     cancel_check: Optional[Callable[[], bool]] = None,
     status_callback: Optional[Callable[[str], None]] = None,
 ) -> bool:
-    """Wait until all PIDs have exited and target_exe is no longer locked."""
+    """Wait until all tracked PIDs have exited and target_exe is no longer locked."""
     deadline = time.monotonic() + timeout_seconds
-    valid_pids = [int(p) for p in pids if isinstance(p, int) and p > 0]
+    tracked = []
+    for item in pids or []:
+        if isinstance(item, dict):
+            pid_val = item.get("pid")
+            if isinstance(pid_val, int) and not isinstance(pid_val, bool) and pid_val > 0:
+                tracked.append(
+                    {
+                        "pid": pid_val,
+                        "create_time": item.get("create_time"),
+                        "image_path": item.get("image_path"),
+                    }
+                )
+        elif isinstance(item, int) and not isinstance(item, bool) and item > 0:
+            tracked.append({"pid": item, "create_time": None, "image_path": None})
+
     pids_exited_at: Optional[float] = None
     notified_other_instance = False
 
@@ -588,7 +1019,7 @@ def wait_for_pids_to_exit(
         if cancel_check and cancel_check():
             raise UpdateCancelledError("Update cancelled while waiting for app to close.")
 
-        still_alive = [p for p in valid_pids if is_process_alive(p)]
+        still_alive = [e for e in tracked if _is_tracked_process_still_alive(e)]
         if not still_alive:
             if not target_exe or is_file_writable_unlocked(target_exe):
                 return True
@@ -627,8 +1058,43 @@ def check_directory_writable(dir_path: str) -> tuple:
         return False, str(e)
 
 
+_PE_VALID_MACHINES = {0x8664, 0x014C}  # IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386
+_IMAGE_FILE_EXECUTABLE_IMAGE = 0x0002
+_IMAGE_FILE_DLL = 0x2000
+
+
+def validate_windows_pe_executable(file_path: str) -> tuple:
+    """Validate DOS header, PE signature, COFF machine type, and executable (non-DLL) flags."""
+    try:
+        file_size = os.path.getsize(file_path)
+        if file_size < 64:
+            return False, "File is too small to be a valid Windows executable (.exe)."
+        with open(file_path, "rb") as f:
+            dos_header = f.read(64)
+            if len(dos_header) < 64 or dos_header[:2] != b"MZ":
+                return False, "File is not a valid Windows executable (.exe)."
+            e_lfanew = struct.unpack_from("<I", dos_header, 0x3C)[0]
+            if e_lfanew < 64 or e_lfanew + 24 > file_size:
+                return False, "File has an invalid Windows PE header offset."
+            f.seek(e_lfanew)
+            pe_hdr = f.read(24)
+            if len(pe_hdr) < 24 or pe_hdr[:4] != b"PE\x00\x00":
+                return False, "File is missing a valid Windows PE signature."
+            machine = struct.unpack_from("<H", pe_hdr, 4)[0]
+            if machine not in _PE_VALID_MACHINES:
+                return False, f"Executable has unsupported architecture (machine=0x{machine:04x})."
+            characteristics = struct.unpack_from("<H", pe_hdr, 22)[0]
+            if not (characteristics & _IMAGE_FILE_EXECUTABLE_IMAGE):
+                return False, "PE file is not marked as executable."
+            if characteristics & _IMAGE_FILE_DLL:
+                return False, "PE file is a DLL rather than a Windows executable (.exe)."
+        return True, ""
+    except OSError as e:
+        return False, f"Could not inspect downloaded executable: {e}"
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Validate every redirect hop BEFORE following it to prevent HTTPS->HTTP downgrades."""
+    """Validate every redirect hop BEFORE following it (HTTPS + strict GitHub host allowlist)."""
 
     def __init__(self, allow_insecure_local: bool = False):
         super().__init__()
@@ -636,14 +1102,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        parsed = urllib.parse.urlparse(resolved)
-        host = (parsed.hostname or "").lower()
-        is_allowed_local = (
-            self.allow_insecure_local
-            and parsed.scheme == "http"
-            and host in ("127.0.0.1", "localhost")
-        )
-        if parsed.scheme != "https" and not is_allowed_local:
+        if not is_safe_github_url(resolved, allow_insecure_local=self.allow_insecure_local):
             raise UpdateStepError(1, f"Blocked insecure redirect to: {resolved}")
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
@@ -657,10 +1116,39 @@ def download_file_with_progress(
     cancel_check: Optional[Callable[[], bool]] = None,
     allow_insecure_local: bool = False,
     timeout: int = 30,
+    require_sha256: bool = True,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
 ) -> dict:
     """Download an .exe file to dest_path with live progress and integrity checks."""
     if not is_safe_github_url(url, allow_insecure_local=allow_insecure_local):
         raise UpdateStepError(1, f"Blocked unsafe download URL: {url}")
+
+    normalized_sha256 = None
+    if expected_sha256 is not None:
+        if isinstance(expected_sha256, str) and re.fullmatch(
+            r"[0-9a-fA-F]{64}", expected_sha256.strip()
+        ):
+            normalized_sha256 = expected_sha256.strip().lower()
+        else:
+            raise UpdateStepError(1, "Invalid expected SHA-256 digest format.")
+
+    if require_sha256 and not normalized_sha256:
+        raise UpdateStepError(
+            1,
+            "SHA-256 checksum is missing for this release. "
+            "Please click 'Show on GitHub' to download manually.",
+        )
+
+    if expected_size is not None and expected_size > max_bytes:
+        raise UpdateStepError(
+            1,
+            f"Release asset exceeds maximum allowed download size ({format_bytes(max_bytes)}).",
+        )
+    max_allowed = (
+        min(expected_size, max_bytes)
+        if (expected_size is not None and expected_size > 0)
+        else max_bytes
+    )
 
     req = urllib.request.Request(
         url,
@@ -669,40 +1157,68 @@ def download_file_with_progress(
             "Accept": "application/octet-stream",
         },
     )
-    opener = urllib.request.build_opener(_SafeRedirectHandler(allow_insecure_local=allow_insecure_local))
+    opener = urllib.request.build_opener(
+        _SafeRedirectHandler(allow_insecure_local=allow_insecure_local)
+    )
 
     downloaded = 0
     hasher = hashlib.sha256()
-    header_bytes = b""
     start_time = time.monotonic()
     last_emit = 0.0
+    read_slice_timeout = min(2.0, max(0.2, float(timeout)))
 
     try:
         with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl()
-            if final_url and not allow_insecure_local:
-                parsed_final = urllib.parse.urlparse(final_url)
-                if parsed_final.scheme != "https":
-                    raise UpdateStepError(1, f"Blocked insecure redirect to: {final_url}")
+            if final_url and not is_safe_github_url(
+                final_url, allow_insecure_local=allow_insecure_local
+            ):
+                raise UpdateStepError(1, f"Blocked insecure redirect to: {final_url}")
 
-            content_length_hdr = resp.headers.get("Content-Length")
+            # Shorten socket read timeout so cancellation interrupts stalled streams promptly
+            try:
+                raw_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                if raw_sock is not None and hasattr(raw_sock, "settimeout"):
+                    raw_sock.settimeout(read_slice_timeout)
+            except Exception:
+                pass
+
+            content_length_hdr = (resp.headers.get("Content-Length") or "").strip()
             content_length = (
                 int(content_length_hdr)
-                if content_length_hdr and content_length_hdr.isdigit()
+                if content_length_hdr and content_length_hdr.isascii() and content_length_hdr.isdigit()
                 else None
             )
+            if content_length is not None and content_length > max_allowed:
+                raise UpdateStepError(
+                    1,
+                    f"Downloaded file size exceeds limit ({format_bytes(content_length)} > {format_bytes(max_allowed)}).",
+                )
             total_bytes = content_length or expected_size or 0
 
+            last_data_time = time.monotonic()
             with open(dest_path, "wb") as out_f:
                 while True:
                     if cancel_check and cancel_check():
                         raise UpdateCancelledError("Download cancelled by user.")
 
-                    chunk = resp.read(65536)
+                    try:
+                        chunk = resp.read(65536)
+                    except (socket.timeout, TimeoutError) as te:
+                        if cancel_check and cancel_check():
+                            raise UpdateCancelledError("Download cancelled by user.") from te
+                        if time.monotonic() - last_data_time >= timeout:
+                            raise UpdateStepError(1, "Download timed out.") from te
+                        continue
+
                     if not chunk:
                         break
-                    if len(header_bytes) < 2:
-                        header_bytes += chunk[: 2 - len(header_bytes)]
+                    last_data_time = time.monotonic()
+                    if downloaded + len(chunk) > max_allowed:
+                        raise UpdateStepError(
+                            1,
+                            f"Downloaded file exceeded allowed size limit ({format_bytes(max_allowed)}).",
+                        )
                     out_f.write(chunk)
                     hasher.update(chunk)
                     downloaded += len(chunk)
@@ -729,14 +1245,13 @@ def download_file_with_progress(
                     1,
                     f"Downloaded file size mismatch ({format_bytes(downloaded)} vs expected {format_bytes(expected_size)}).",
                 )
-            if header_bytes != b"MZ":
-                raise UpdateStepError(
-                    1,
-                    "Downloaded file is not a valid Windows executable (.exe).",
-                )
+
+            pe_ok, pe_reason = validate_windows_pe_executable(dest_path)
+            if not pe_ok:
+                raise UpdateStepError(1, pe_reason)
 
             actual_sha256 = hasher.hexdigest().lower()
-            if expected_sha256 and actual_sha256 != expected_sha256.lower():
+            if normalized_sha256 and actual_sha256 != normalized_sha256:
                 raise UpdateStepError(
                     1,
                     "Downloaded executable failed SHA-256 integrity verification.",
@@ -745,7 +1260,7 @@ def download_file_with_progress(
             return {
                 "bytes": downloaded,
                 "sha256": actual_sha256,
-                "sha256_verified": bool(expected_sha256),
+                "sha256_verified": bool(normalized_sha256),
             }
     except (UpdateCancelledError, UpdateStepError):
         _safe_remove(dest_path)
@@ -778,14 +1293,19 @@ def replace_executable_safely(
     downloaded_exe: str,
     max_wait_seconds: float = 15.0,
     cancel_check: Optional[Callable[[], bool]] = None,
-) -> None:
-    """Atomically replace target_exe with downloaded_exe with automatic rollback."""
+    keep_backup: bool = False,
+) -> Optional[str]:
+    """Atomically replace target_exe with downloaded_exe with automatic rollback.
+
+    When keep_backup=True, preserves target_exe + '.old.bak' and returns its path
+    so callers can roll back if launching the updated binary fails in Step 4.
+    """
     if not os.path.exists(downloaded_exe):
         raise UpdateStepError(2, "Downloaded executable file is missing.")
 
-    with open(downloaded_exe, "rb") as f:
-        if f.read(2) != b"MZ":
-            raise UpdateStepError(2, "Staged update file is not a valid Windows executable.")
+    pe_ok, pe_reason = validate_windows_pe_executable(downloaded_exe)
+    if not pe_ok:
+        raise UpdateStepError(2, f"Staged update file is not a valid Windows executable: {pe_reason}")
 
     target_dir = os.path.dirname(os.path.abspath(target_exe))
     backup_exe = target_exe + ".old.bak"
@@ -793,46 +1313,76 @@ def replace_executable_safely(
     # Ensure downloaded_exe is on the same directory/volume as target_exe for atomic replace
     staged_local = downloaded_exe
     created_local_copy = False
-    if os.path.normcase(os.path.dirname(os.path.abspath(downloaded_exe))) != os.path.normcase(target_dir):
+    if os.path.normcase(
+        os.path.realpath(os.path.dirname(os.path.abspath(downloaded_exe)))
+    ) != os.path.normcase(os.path.realpath(target_dir)):
         staged_local = os.path.join(target_dir, f".{os.path.basename(target_exe)}.staged.tmp")
-        shutil.copy2(downloaded_exe, staged_local)
-        created_local_copy = True
+        try:
+            shutil.copy2(downloaded_exe, staged_local)
+            created_local_copy = True
+        except OSError as e:
+            _safe_remove(staged_local)
+            raise UpdateStepError(2, f"Could not stage update file in target directory: {e}") from e
 
     deadline = time.monotonic() + max_wait_seconds
     last_err = None
+    backup_holds_original = False
+
+    def _attempt_rollback() -> bool:
+        nonlocal backup_holds_original
+        if backup_holds_original and os.path.exists(backup_exe) and not os.path.exists(target_exe):
+            try:
+                _clear_readonly_if_needed(backup_exe)
+                os.replace(backup_exe, target_exe)
+                backup_holds_original = False
+                return True
+            except OSError as rb_err:
+                logger.error(f"Rollback failed: {rb_err}")
+                return False
+        return True
 
     try:
         while True:
             if cancel_check and cancel_check():
+                _attempt_rollback()
                 raise UpdateCancelledError("Update cancelled before file replacement.")
 
             try:
-                _safe_remove(backup_exe)
-                had_existing = os.path.exists(target_exe)
-                if had_existing:
-                    _clear_readonly_if_needed(target_exe)
-                    os.replace(target_exe, backup_exe)
+                if not backup_holds_original:
+                    if os.path.exists(target_exe):
+                        _safe_remove(backup_exe)
+                        _clear_readonly_if_needed(target_exe)
+                        os.replace(target_exe, backup_exe)
+                        backup_holds_original = True
+                    elif os.path.exists(backup_exe):
+                        # Never delete a surviving backup when target_exe is already missing!
+                        backup_holds_original = True
+
                 try:
                     os.replace(staged_local, target_exe)
                 except Exception as swap_err:
-                    # Roll back backup immediately so target_exe is never missing
-                    if had_existing and os.path.exists(backup_exe) and not os.path.exists(target_exe):
-                        try:
-                            os.replace(backup_exe, target_exe)
-                        except OSError as rb_err:
-                            logger.error(f"Rollback failed: {rb_err}")
+                    # Roll back backup immediately; if rollback transiently fails,
+                    # keep backup_holds_original=True so retries never delete backup_exe.
+                    _attempt_rollback()
                     raise swap_err
 
                 if created_local_copy:
                     _safe_remove(downloaded_exe)
-                _safe_remove(backup_exe)
-                return
+                if not keep_backup:
+                    _safe_remove(backup_exe)
+                    return None
+                return backup_exe if (backup_holds_original and os.path.exists(backup_exe)) else None
             except PermissionError as e:
                 last_err = e
             except OSError as e:
                 last_err = e
 
             if time.monotonic() >= deadline:
+                # Final best-effort rollback retries before reporting failure
+                for _ in range(5):
+                    if _attempt_rollback():
+                        break
+                    time.sleep(0.1)
                 raise UpdateStepError(
                     2,
                     f"Could not replace {os.path.basename(target_exe)} (file may still be locked): {last_err}",
@@ -868,16 +1418,20 @@ def launch_updated_app(
     )
 
 
-def cleanup_stale_updater_dirs(max_age_seconds: float = 3600.0):
-    """Best-effort cleanup of abandoned updater staging folders in %TEMP%."""
-    base = os.path.join(tempfile.gettempdir(), "MinimalPDFEditor_Updater")
-    if not os.path.isdir(base):
+def cleanup_stale_update_sessions(max_age_seconds: float = 86400.0):
+    """Best-effort cleanup of abandoned update session folders in LOCALAPPDATA."""
+    base = get_update_sessions_base_dir()
+    if _is_reparse_or_link(base) or not os.path.isdir(base):
         return
     now = time.time()
     try:
         for name in os.listdir(base):
+            if not name.startswith("session_"):
+                continue
             path = os.path.join(base, name)
-            if not os.path.isdir(path):
+            if _is_reparse_or_link(path) or not os.path.isdir(path):
+                continue
+            if not is_safe_update_session_dir(path):
                 continue
             try:
                 if now - os.path.getmtime(path) >= max_age_seconds:
@@ -888,41 +1442,72 @@ def cleanup_stale_updater_dirs(max_age_seconds: float = 3600.0):
         pass
 
 
+def cleanup_stale_updater_dirs(
+    max_age_seconds: float = 3600.0,
+    session_max_age_seconds: float = 86400.0,
+):
+    """Best-effort cleanup of abandoned updater staging folders and stale update sessions."""
+    base = get_updater_base_dir()
+    if not _is_reparse_or_link(base) and os.path.isdir(base):
+        now = time.time()
+        try:
+            for name in os.listdir(base):
+                if not name.startswith("run_"):
+                    continue
+                path = os.path.join(base, name)
+                if _is_reparse_or_link(path) or not os.path.isdir(path):
+                    continue
+                if not is_safe_updater_run_dir(path):
+                    continue
+                try:
+                    if now - os.path.getmtime(path) >= max_age_seconds:
+                        shutil.rmtree(path, ignore_errors=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    cleanup_stale_update_sessions(max_age_seconds=session_max_age_seconds)
+
+
 # ---------------------------------------------------------------------------
 # Full Editor Session Serialization & Restoration
 # ---------------------------------------------------------------------------
 
-def get_app_local_data_dir() -> str:
-    if sys.platform == "win32":
-        base = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
-    elif sys.platform == "darwin":
-        base = os.path.expanduser("~/Library/Application Support")
-    else:
-        base = os.path.expanduser("~/.local/share")
-    path = os.path.join(base, "MinimalPDFEditor")
-    os.makedirs(path, exist_ok=True)
-    return path
-
-
-def _store_pdf_blob(pdfs_dir: str, pdf_bytes: Optional[bytes], written_hashes: set) -> Optional[str]:
+def _store_pdf_blob(
+    pdfs_dir: str,
+    pdf_bytes: Optional[bytes],
+    written_hashes: set,
+    id_cache: Optional[dict] = None,
+) -> Optional[str]:
     if not pdf_bytes:
         return None
+    obj_id = id(pdf_bytes)
+    if id_cache is not None and obj_id in id_cache:
+        return id_cache[obj_id]
     digest = hashlib.sha256(pdf_bytes).hexdigest()
     if digest not in written_hashes:
         out_path = os.path.join(pdfs_dir, f"{digest}.pdf")
-        with open(out_path, "wb") as f:
+        tmp_path = out_path + ".tmp"
+        with open(tmp_path, "wb") as f:
             f.write(pdf_bytes)
+        os.replace(tmp_path, out_path)
         written_hashes.add(digest)
+    if id_cache is not None:
+        id_cache[obj_id] = digest
     return digest
 
 
-def _serialize_history_stack(stack: list, pdfs_dir: str, written_hashes: set) -> list:
+def _serialize_history_stack(
+    stack: list, pdfs_dir: str, written_hashes: set, id_cache: Optional[dict] = None
+) -> list:
     serialized = []
     for entry in stack:
         serialized.append(
             {
                 "items_json": entry.get("items_json", "{\"items\": []}"),
-                "pdf_hash": _store_pdf_blob(pdfs_dir, entry.get("pdf_bytes"), written_hashes),
+                "pdf_hash": _store_pdf_blob(
+                    pdfs_dir, entry.get("pdf_bytes"), written_hashes, id_cache=id_cache
+                ),
                 "z_highlight": entry.get("z_highlight", 10.0),
                 "z_general": entry.get("z_general", 100.0),
                 "z_comment": entry.get("z_comment", 1000.0),
@@ -931,20 +1516,55 @@ def _serialize_history_stack(stack: list, pdfs_dir: str, written_hashes: set) ->
     return serialized
 
 
+def _load_verified_pdf_blob(
+    pdfs_dir: str, pdf_hash: object, blob_cache: dict
+) -> Optional[bytes]:
+    """Validate 64-hex pdf_hash (blocking traversal), read blob, and verify its SHA-256 digest."""
+    if not isinstance(pdf_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", pdf_hash):
+        logger.error(f"Invalid or unsafe session pdf_hash rejected: {pdf_hash!r}")
+        return None
+    if pdf_hash in blob_cache:
+        return blob_cache[pdf_hash]
+
+    blob_path = os.path.join(pdfs_dir, f"{pdf_hash}.pdf")
+    try:
+        if _is_reparse_or_link(pdfs_dir) or _is_reparse_or_link(blob_path):
+            logger.error(f"Refused symlink/junction session PDF blob: {blob_path}")
+            blob_cache[pdf_hash] = None
+            return None
+        pdfs_real = os.path.normcase(os.path.realpath(pdfs_dir))
+        blob_real = os.path.normcase(os.path.realpath(blob_path))
+        if os.path.dirname(blob_real) != pdfs_real or not os.path.isfile(blob_path):
+            logger.error(f"Session PDF blob missing or outside pdfs dir: {blob_path}")
+            blob_cache[pdf_hash] = None
+            return None
+        with open(blob_path, "rb") as f:
+            data = f.read()
+        actual_hash = hashlib.sha256(data).hexdigest()
+        if actual_hash != pdf_hash:
+            logger.error(
+                f"Session PDF blob integrity mismatch for {pdf_hash}: got {actual_hash}"
+            )
+            blob_cache[pdf_hash] = None
+            return None
+        blob_cache[pdf_hash] = data
+        return data
+    except OSError as e:
+        logger.error(f"Could not read session PDF blob {blob_path}: {e}")
+        blob_cache[pdf_hash] = None
+        return None
+
+
 def _deserialize_history_stack(serialized: list, pdfs_dir: str, blob_cache: dict) -> list:
     result = []
     for entry in serialized or []:
+        if not isinstance(entry, dict):
+            continue
         pdf_hash = entry.get("pdf_hash")
-        pdf_bytes = None
-        if pdf_hash:
-            if pdf_hash not in blob_cache:
-                blob_path = os.path.join(pdfs_dir, f"{pdf_hash}.pdf")
-                if os.path.exists(blob_path):
-                    with open(blob_path, "rb") as f:
-                        blob_cache[pdf_hash] = f.read()
-                else:
-                    blob_cache[pdf_hash] = None
-            pdf_bytes = blob_cache[pdf_hash]
+        pdf_bytes = _load_verified_pdf_blob(pdfs_dir, pdf_hash, blob_cache) if pdf_hash else None
+        if pdf_bytes is None:
+            logger.warning("Dropping corrupted or missing history entry during session restore.")
+            continue
         result.append(
             {
                 "items_json": entry.get("items_json", "{\"items\": []}"),
@@ -963,10 +1583,11 @@ def capture_editor_session(editor, session_dir: str) -> str:
     pdfs_dir = os.path.join(session_dir, "pdfs")
     os.makedirs(pdfs_dir, exist_ok=True)
     written_hashes = set()
+    id_cache = {}
 
     has_document = bool(editor.doc is not None and editor.original_pdf_bytes is not None)
     original_pdf_hash = (
-        _store_pdf_blob(pdfs_dir, editor.original_pdf_bytes, written_hashes)
+        _store_pdf_blob(pdfs_dir, editor.original_pdf_bytes, written_hashes, id_cache=id_cache)
         if has_document
         else None
     )
@@ -989,10 +1610,10 @@ def capture_editor_session(editor, session_dir: str) -> str:
         "z_general": float(getattr(editor, "z_general", 100.0)),
         "z_comment": float(getattr(editor, "z_comment", 1000.0)),
         "undo_stack": _serialize_history_stack(
-            getattr(editor, "undo_stack", []), pdfs_dir, written_hashes
+            getattr(editor, "undo_stack", []), pdfs_dir, written_hashes, id_cache=id_cache
         ),
         "redo_stack": _serialize_history_stack(
-            getattr(editor, "redo_stack", []), pdfs_dir, written_hashes
+            getattr(editor, "redo_stack", []), pdfs_dir, written_hashes, id_cache=id_cache
         ),
         "view_zoom": float(getattr(editor, "view_zoom", 1.0)),
         "scroll_x": int(scroll_x),
@@ -1023,13 +1644,19 @@ def capture_editor_session(editor, session_dir: str) -> str:
 def restore_editor_session(editor, session_dir: str) -> bool:
     """Restore complete open PDF content, edits, undo/redo history, and UI state."""
     session_file = os.path.join(session_dir, "session.json")
-    if not os.path.exists(session_file):
+    if _is_reparse_or_link(session_dir) or _is_reparse_or_link(session_file):
+        logger.error(f"Refused symlink/junction session path: {session_file}")
+        return False
+    if not os.path.isfile(session_file):
         logger.warning(f"Session file not found: {session_file}")
         return False
 
     try:
         with open(session_file, "r", encoding="utf-8") as f:
             payload = json.load(f)
+        if not isinstance(payload, dict):
+            logger.error("Session payload is not a JSON object.")
+            return False
 
         # Restore UI & tool state (blocking signals to avoid mutating history)
         editor.last_scales = dict(payload.get("last_scales") or {})
@@ -1091,19 +1718,31 @@ def restore_editor_session(editor, session_dir: str) -> bool:
 
         if payload.get("has_document"):
             pdf_hash = payload.get("original_pdf_hash")
-            pdf_path = os.path.join(pdfs_dir, f"{pdf_hash}.pdf") if pdf_hash else None
-            if not pdf_path or not os.path.exists(pdf_path):
-                logger.error(f"Session PDF blob missing: {pdf_path}")
+            pdf_bytes = _load_verified_pdf_blob(pdfs_dir, pdf_hash, blob_cache)
+            if pdf_bytes is None:
+                logger.error(f"Session PDF blob missing, invalid, or corrupted: {pdf_hash!r}")
                 return False
 
-            with open(pdf_path, "rb") as f:
-                pdf_bytes = f.read()
-            blob_cache[pdf_hash] = pdf_bytes
+            items_state_json = payload.get("items_state_json", "{\"items\": []}")
+            if not isinstance(items_state_json, str):
+                logger.error("Session items_state_json is not a string.")
+                return False
+            parsed_items = json.loads(items_state_json)
+            if not isinstance(parsed_items, dict) or not isinstance(parsed_items.get("items", []), list):
+                logger.error("Session items_state_json has invalid schema.")
+                return False
 
             editor.original_pdf_bytes = pdf_bytes
             editor.original_filename = payload.get("original_filename")
             editor.current_pdf_dir = payload.get("current_pdf_dir")
             editor.session_save_dir = payload.get("session_save_dir")
+
+            old_doc = getattr(editor, "doc", None)
+            if old_doc is not None:
+                try:
+                    old_doc.close()
+                except Exception:
+                    pass
             editor.doc = fitz.open("pdf", editor.original_pdf_bytes)
             editor.load_pdf()
 
@@ -1111,8 +1750,21 @@ def restore_editor_session(editor, session_dir: str) -> bool:
             editor.z_general = float(payload.get("z_general", 100.0))
             editor.z_comment = float(payload.get("z_comment", 1000.0))
 
-            items_state_json = payload.get("items_state_json", "{\"items\": []}")
-            editor.restore_state(items_state_json)
+            restore_fn = editor.restore_state
+            try:
+                sig = inspect.signature(restore_fn)
+                supports_raise = "raise_on_error" in sig.parameters
+            except (TypeError, ValueError):
+                supports_raise = False
+
+            restore_result = (
+                restore_fn(items_state_json, raise_on_error=True)
+                if supports_raise
+                else restore_fn(items_state_json)
+            )
+            if restore_result is False:
+                logger.error("editor.restore_state() reported failure.")
+                return False
 
             editor.undo_stack = _deserialize_history_stack(
                 payload.get("undo_stack", []), pdfs_dir, blob_cache
@@ -1323,6 +1975,7 @@ class UpdateCheckDialog(QDialog):
             self.start_check()
 
     def start_check(self):
+        _ensure_app_quit_cleanup()
         worker = UpdateCheckWorker(
             self.current_version,
             api_url=self.api_url,
@@ -1363,6 +2016,14 @@ class UpdateCheckDialog(QDialog):
                 "You are already running the latest release of Minimal PDF Editor."
             )
             self.lbl_latest_val.setStyleSheet("color: #ffffff; font-size: 13px; font-weight: bold;")
+        elif info.comparison is None:
+            self.lbl_status_title.setText("ℹ️ Version Comparison Unavailable")
+            self.lbl_status_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #dcdcaa;")
+            self.lbl_status_subtitle.setText(
+                f"Could not automatically compare your version ({self.current_version}) "
+                f"with the GitHub release tag ({info.tag_name}). Click 'Show on GitHub' to inspect it."
+            )
+            self.lbl_latest_val.setStyleSheet("color: #dcdcaa; font-size: 13px; font-weight: bold;")
         else:
             self.lbl_status_title.setText("✅ Up to Date (Development / Newer Build)")
             self.lbl_status_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #61afef;")
@@ -1387,15 +2048,7 @@ class UpdateCheckDialog(QDialog):
                 )
                 self.lbl_asset_info.show()
 
-                if self.is_frozen:
-                    self.btn_update.setEnabled(True)
-                    self.lbl_hint.setText(
-                        "Clicking Update will close the app, download and replace the .exe, "
-                        "and restart automatically with your current PDF and editing state."
-                    )
-                    self.lbl_hint.setStyleSheet("font-size: 11px; color: #9cdcfe;")
-                    self.lbl_hint.show()
-                else:
+                if not self.is_frozen:
                     self.btn_update.setEnabled(False)
                     self.btn_update.setToolTip(
                         "Automatic update requires running the standalone Windows executable (.exe)."
@@ -1405,6 +2058,25 @@ class UpdateCheckDialog(QDialog):
                         "(currently running from Python source)."
                     )
                     self.lbl_hint.setStyleSheet("font-size: 11px; color: #dcdcaa;")
+                    self.lbl_hint.show()
+                elif not info.windows_asset_sha256:
+                    self.btn_update.setEnabled(False)
+                    self.btn_update.setToolTip(
+                        "Automatic update requires a SHA-256 checksum for integrity verification."
+                    )
+                    self.lbl_hint.setText(
+                        "This release does not provide a SHA-256 checksum for verification. "
+                        "Click 'Show on GitHub' to inspect and download manually."
+                    )
+                    self.lbl_hint.setStyleSheet("font-size: 11px; color: #dcdcaa;")
+                    self.lbl_hint.show()
+                else:
+                    self.btn_update.setEnabled(True)
+                    self.lbl_hint.setText(
+                        "Clicking Update will close the app, download and verify the .exe (SHA-256), "
+                        "replace it safely, and restart automatically with your current PDF and editing state."
+                    )
+                    self.lbl_hint.setStyleSheet("font-size: 11px; color: #9cdcfe;")
                     self.lbl_hint.show()
             else:
                 self.btn_update.setEnabled(False)
@@ -1434,7 +2106,12 @@ class UpdateCheckDialog(QDialog):
         open_url_in_browser(url)
 
     def on_update_clicked(self):
-        if self.release_info and self.release_info.windows_download_url and self.is_frozen:
+        if (
+            self.release_info
+            and self.release_info.windows_download_url
+            and self.release_info.windows_asset_sha256
+            and self.is_frozen
+        ):
             self.update_requested = True
             self.accept()
 
@@ -1468,6 +2145,152 @@ class UpdateCheckDialog(QDialog):
 # ---------------------------------------------------------------------------
 # Automatic Updater Staging & Graphical Progress Window (Windows)
 # ---------------------------------------------------------------------------
+
+def _create_windows_job_for_process(proc: subprocess.Popen):
+    """Attach proc to a Windows Job Object (without KILL_ON_JOB_CLOSE) so timeout can terminate the entire tree."""
+    if sys.platform != "win32" or getattr(proc, "pid", None) is None:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        proc_handle = getattr(proc, "_handle", None)
+        if not isinstance(proc_handle, int) or proc_handle <= 0:
+            return None
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        if not kernel32.AssignProcessToJobObject(job, proc_handle):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _close_windows_job(job_handle) -> None:
+    if not job_handle or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(job_handle)
+    except Exception:
+        pass
+
+
+def _terminate_process_tree(proc: subprocess.Popen, job_handle=None) -> None:
+    """Terminate spawned updater bootloader AND all child processes cleanly before cleaning staging dirs."""
+    if job_handle and sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateJobObject.restype = wintypes.BOOL
+            kernel32.TerminateJobObject(job_handle, 1)
+        except Exception:
+            pass
+
+    if sys.platform == "win32" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def validate_updater_manifest(manifest: object, strict_paths: Optional[bool] = None) -> dict:
+    """Validate and sanitize an updater manifest before running AutoUpdateWindow / AutoUpdateWorker."""
+    if not isinstance(manifest, dict):
+        raise ValueError("Update manifest must be a JSON object.")
+
+    sanitized = dict(manifest)
+    is_frozen = bool(getattr(sys, "frozen", False))
+
+    # NEVER allow insecure local HTTP or skipping SHA-256 in frozen production executables
+    if is_frozen:
+        allow_insecure_local = False
+        sanitized["allow_insecure_local"] = False
+        sanitized.pop("allow_missing_sha256_for_tests", None)
+    else:
+        raw_allow = sanitized.get("allow_insecure_local", False)
+        allow_insecure_local = raw_allow if isinstance(raw_allow, bool) else False
+        sanitized["allow_insecure_local"] = allow_insecure_local
+
+    if strict_paths is None:
+        strict_paths = is_frozen or not allow_insecure_local
+
+    target_exe = sanitized.get("target_exe")
+    if not isinstance(target_exe, str) or not target_exe.strip() or "\x00" in target_exe:
+        raise ValueError("Update manifest is missing a valid 'target_exe' path.")
+    if not target_exe.strip().lower().endswith(".exe"):
+        raise ValueError("Update manifest 'target_exe' must point to a Windows executable (.exe).")
+    if _is_reparse_or_link(target_exe):
+        raise ValueError("Update manifest 'target_exe' cannot be a symlink or junction.")
+
+    download_url = sanitized.get("download_url")
+    if not isinstance(download_url, str) or not is_safe_github_url(
+        download_url, allow_insecure_local=allow_insecure_local
+    ):
+        raise ValueError("Update manifest contains an invalid or disallowed 'download_url'.")
+
+    for path_key in ("ready_file", "ack_file", "updater_dir", "session_dir"):
+        val = sanitized.get(path_key)
+        if val is None or val == "":
+            continue
+        if not isinstance(val, str) or "\x00" in val or _is_reparse_or_link(val):
+            raise ValueError(f"Update manifest '{path_key}' is invalid or a symlink/junction.")
+
+    if strict_paths:
+        updater_dir = sanitized.get("updater_dir")
+        if updater_dir and not is_safe_updater_run_dir(updater_dir):
+            raise ValueError(f"Disallowed updater staging directory: {updater_dir}")
+        session_dir = sanitized.get("session_dir")
+        if session_dir and not is_safe_update_session_dir(session_dir):
+            raise ValueError(f"Disallowed update session directory: {session_dir}")
+        ack_file = sanitized.get("ack_file")
+        if ack_file and not is_safe_update_ack_path(ack_file):
+            raise ValueError(f"Disallowed update ack file path: {ack_file}")
+        ready_file = sanitized.get("ready_file")
+        if ready_file and not is_safe_update_ack_path(ready_file):
+            raise ValueError(f"Disallowed updater ready file path: {ready_file}")
+
+    return sanitized
+
 
 def prepare_and_launch_updater(
     editor,
@@ -1517,9 +2340,10 @@ def prepare_and_launch_updater(
         QApplication.restoreOverrideCursor()
         editor.setEnabled(was_enabled)
 
-    # 1. Capture complete editing session
-    sessions_root = os.path.join(get_app_local_data_dir(), "update_sessions")
-    session_dir = os.path.join(sessions_root, f"session_{ts}_{pid}")
+    # 1. Capture complete editing session in an unpredictable mkdtemp directory
+    sessions_root = get_update_sessions_base_dir()
+    os.makedirs(sessions_root, exist_ok=True)
+    session_dir = tempfile.mkdtemp(prefix=f"session_{ts}_{pid}_", dir=sessions_root)
     try:
         capture_editor_session(editor, session_dir)
     except Exception as e:
@@ -1534,20 +2358,24 @@ def prepare_and_launch_updater(
         )
         return False
 
-    # 2. Prepare temp updater copy so target_exe is not locked while replacing
-    updater_root = os.path.join(tempfile.gettempdir(), "MinimalPDFEditor_Updater")
-    updater_dir = os.path.join(updater_root, f"run_{ts}_{pid}")
-    os.makedirs(updater_dir, exist_ok=True)
+    # 2. Prepare temp updater copy in an unpredictable mkdtemp directory so target_exe is unlocked
+    updater_root = get_updater_base_dir()
+    os.makedirs(updater_root, exist_ok=True)
+    updater_dir = tempfile.mkdtemp(prefix=f"run_{ts}_{pid}_", dir=updater_root)
 
     ready_file = os.path.join(updater_dir, "updater_ready.flag")
     ack_file = os.path.join(updater_dir, "restored_ack.flag")
     manifest_path = os.path.join(updater_dir, "manifest.json")
+    job_handle = None
 
     try:
         src_exe = updater_source_exe or target_exe
         updater_exe = os.path.join(updater_dir, "Minimal_PDF_Editor_Updater.exe")
         shutil.copy2(src_exe, updater_exe)
 
+        effective_allow_local = (
+            bool(allow_insecure_local) if not getattr(sys, "frozen", False) else False
+        )
         manifest = {
             "target_exe": target_exe,
             "download_url": release_info.windows_download_url,
@@ -1557,12 +2385,12 @@ def prepare_and_launch_updater(
             "current_version": current_version,
             "new_version": release_info.tag_name,
             "release_url": release_info.html_url,
-            "pids_to_wait": get_pids_to_wait_for(target_exe),
+            "pids_to_wait": get_pid_identities_to_wait_for(target_exe),
             "session_dir": session_dir,
             "ready_file": ready_file,
             "ack_file": ack_file,
             "updater_dir": updater_dir,
-            "allow_insecure_local": bool(allow_insecure_local),
+            "allow_insecure_local": effective_allow_local,
         }
         with open(manifest_path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
@@ -1576,8 +2404,10 @@ def prepare_and_launch_updater(
             close_fds=True,
             creationflags=creationflags,
         )
+        job_handle = _create_windows_job_for_process(proc)
     except Exception as e:
         logger.error("Failed to launch updater process", exc_info=True)
+        _close_windows_job(job_handle)
         shutil.rmtree(session_dir, ignore_errors=True)
         shutil.rmtree(updater_dir, ignore_errors=True)
         _restore_editor_ui()
@@ -1605,12 +2435,8 @@ def prepare_and_launch_updater(
 
     if not ready:
         logger.error("Updater process exited or timed out before signaling readiness")
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                pass
+        _terminate_process_tree(proc, job_handle=job_handle)
+        _close_windows_job(job_handle)
         shutil.rmtree(session_dir, ignore_errors=True)
         shutil.rmtree(updater_dir, ignore_errors=True)
         editor.setEnabled(was_enabled)
@@ -1621,6 +2447,9 @@ def prepare_and_launch_updater(
             "Your application has been kept open and your work is untouched.",
         )
         return False
+
+    # Detach job handle cleanly without killing the running updater process tree
+    _close_windows_job(job_handle)
 
     # 4. Close the main application cleanly so the updater can replace the .exe
     logger.info("Updater is ready; closing main application for update.")
@@ -1750,7 +2579,12 @@ class AutoUpdateWorker(QThread):
         session_dir = self.manifest.get("session_dir")
         ack_file = self.manifest.get("ack_file")
         updater_dir = self.manifest.get("updater_dir")
-        allow_insecure_local = bool(self.manifest.get("allow_insecure_local", False))
+        is_frozen = bool(getattr(sys, "frozen", False))
+        raw_allow_local = self.manifest.get("allow_insecure_local", False)
+        allow_insecure_local = False if is_frozen else (raw_allow_local is True)
+        require_sha256 = True if is_frozen else (
+            not (self.manifest.get("allow_missing_sha256_for_tests", False) is True)
+        )
         visual_pause = float(self.manifest.get("visual_pause_seconds", 0.35))
         restart_ack_timeout = float(self.manifest.get("restart_ack_timeout_seconds", 30.0))
 
@@ -1759,6 +2593,7 @@ class AutoUpdateWorker(QThread):
             f".{os.path.basename(target_exe)}.update.tmp",
         )
         current_step = 0
+        backup_exe_path: Optional[str] = None
 
         try:
             # --- Step 1: Closing Minimal PDF Editor ---
@@ -1794,6 +2629,7 @@ class AutoUpdateWorker(QThread):
                 progress_callback=lambda d, t, spd: self.download_progress.emit(d, t, spd),
                 cancel_check=self.is_cancelled,
                 allow_insecure_local=allow_insecure_local,
+                require_sha256=require_sha256,
             )
             verified_suffix = " (SHA-256 verified)" if dl_info["sha256_verified"] else ""
             self.step_completed.emit(
@@ -1811,11 +2647,13 @@ class AutoUpdateWorker(QThread):
                 self.in_critical_replace = True
             self.step_started.emit(2, f"Replacing {os.path.basename(target_exe)}...")
             try:
-                replace_executable_safely(
+                # Retain .old.bak through Step 4 so Restore Previous App can roll back if launch fails
+                backup_exe_path = replace_executable_safely(
                     target_exe,
                     staging_exe,
                     max_wait_seconds=15.0,
                     cancel_check=None,  # Never interrupt atomic swap mid-flight
+                    keep_backup=True,
                 )
             finally:
                 with self._state_lock:
@@ -1846,10 +2684,13 @@ class AutoUpdateWorker(QThread):
                 if ack_file and os.path.exists(ack_file):
                     try:
                         with open(ack_file, "r", encoding="utf-8") as af:
-                            ack_status = af.read().strip().lower()
+                            content = af.read().strip().lower()
+                        if content:
+                            ack_status = content
+                            break
                     except OSError:
-                        ack_status = ""
-                    break
+                        # Transient sharing/AV lock on Windows; retry until deadline
+                        pass
                 rc = proc.poll()
                 if rc is not None:
                     if rc != 0:
@@ -1858,6 +2699,10 @@ class AutoUpdateWorker(QThread):
                         )
                     break
                 time.sleep(0.1)
+
+            # Step 4 succeeded; safe to clean up the previous executable backup now
+            if backup_exe_path:
+                _safe_remove(backup_exe_path)
 
             if ack_status == "restored":
                 self.step_completed.emit(
@@ -1902,6 +2747,8 @@ class AutoUpdateWindow(QDialog):
 
     def __init__(self, manifest: dict, icon: Optional[QIcon] = None, auto_close_ms: int = 1600):
         super().__init__()
+        if not isinstance(manifest, dict):
+            raise ValueError("Update manifest must be a JSON object.")
         self.manifest = dict(manifest)
         self.auto_close_ms = auto_close_ms
         self.worker: Optional[AutoUpdateWorker] = None
@@ -1910,6 +2757,8 @@ class AutoUpdateWindow(QDialog):
         self._in_progress = False
         self._non_cancellable = False
         self._cancelling = False
+        self._step3_replaced = False
+        self._backup_exe_path: Optional[str] = None
 
         self.setWindowTitle("Minimal PDF Editor — Automatic Update")
         if icon is not None:
@@ -2029,6 +2878,7 @@ class AutoUpdateWindow(QDialog):
         self._start_worker()
 
     def _start_worker(self):
+        _ensure_app_quit_cleanup()
         self._finished = False
         self._in_progress = True
         self._non_cancellable = False
@@ -2107,9 +2957,16 @@ class AutoUpdateWindow(QDialog):
     def _on_step_completed(self, idx: int, detail: str):
         if 0 <= idx < len(self.step_rows):
             self.step_rows[idx].set_done(detail)
-        if idx == 1:
+        if idx == 0:
+            # Original process has already exited; clear stale PIDs so Retry never waits on recycled PIDs
+            self.manifest["pids_to_wait"] = []
+        elif idx == 1:
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
+        elif idx == 2:
+            self._step3_replaced = True
+            target_exe = self.manifest.get("target_exe")
+            self._backup_exe_path = (target_exe + ".old.bak") if target_exe else None
 
     def _on_download_progress(self, downloaded: int, total: int, speed_bps: float):
         if total > 0:
@@ -2189,6 +3046,8 @@ class AutoUpdateWindow(QDialog):
         self._in_progress = False
         self._non_cancellable = False
         self._cancelling = False
+        self._step3_replaced = False
+        self._backup_exe_path = None
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.lbl_header.setText("✅ Update Complete!")
@@ -2203,6 +3062,19 @@ class AutoUpdateWindow(QDialog):
             self._auto_close_timer.start(self.auto_close_ms)
 
     def _retry_update(self):
+        # If Step 3 already replaced target_exe before Step 4 failed, restore .old.bak first
+        # so the retry starts from the original executable without overwriting the good backup.
+        target_exe = self.manifest.get("target_exe")
+        backup_candidate = self._backup_exe_path or ((target_exe + ".old.bak") if target_exe else None)
+        if self._step3_replaced and target_exe and backup_candidate and os.path.exists(backup_candidate):
+            try:
+                _clear_readonly_if_needed(target_exe)
+                _clear_readonly_if_needed(backup_candidate)
+                os.replace(backup_candidate, target_exe)
+                self._step3_replaced = False
+                self._backup_exe_path = None
+            except OSError as e:
+                logger.warning(f"Could not roll back backup before retry: {e}")
         self.lbl_header.setText("Updating Minimal PDF Editor")
         self.lbl_header.setStyleSheet("font-size: 17px; font-weight: bold; color: #ffffff;")
         self._start_worker()
@@ -2211,11 +3083,68 @@ class AutoUpdateWindow(QDialog):
         target_exe = self.manifest.get("target_exe")
         session_dir = self.manifest.get("session_dir")
         updater_dir = self.manifest.get("updater_dir")
-        if not target_exe or not os.path.exists(target_exe):
+        if not target_exe:
             QMessageBox.critical(
                 self,
                 "Restore Failed",
-                f"Could not find the application executable to restore:\n{target_exe or '(unknown)'}",
+                "Could not find the application executable to restore:\n(unknown)",
+            )
+            return
+
+        # If Step 3 already replaced target_exe (e.g. Step 4 launch failed), roll back to the
+        # previous binary from .old.bak (or our updater_exe copy) BEFORE relaunching!
+        backup_candidate = self._backup_exe_path or (target_exe + ".old.bak")
+        if self._step3_replaced or (not os.path.exists(target_exe) and os.path.exists(backup_candidate)):
+            rollback_src = None
+            is_temp_copy = False
+            if os.path.exists(backup_candidate):
+                rollback_src = backup_candidate
+            elif updater_dir:
+                updater_copy = os.path.join(updater_dir, "Minimal_PDF_Editor_Updater.exe")
+                if os.path.exists(updater_copy):
+                    rollback_src = updater_copy
+                    is_temp_copy = True
+            elif getattr(sys, "frozen", False) and os.path.exists(sys.executable):
+                rollback_src = sys.executable
+                is_temp_copy = True
+
+            if not rollback_src:
+                QMessageBox.critical(
+                    self,
+                    "Restore Failed",
+                    "The previous version backup is unavailable, so automatic rollback could not complete.",
+                )
+                return
+
+            try:
+                if is_temp_copy:
+                    # Copy updater binary to a temp staged file in target dir so we don't move our running exe
+                    target_dir = os.path.dirname(os.path.abspath(target_exe))
+                    staged_rb = os.path.join(target_dir, f".{os.path.basename(target_exe)}.rollback.tmp")
+                    shutil.copy2(rollback_src, staged_rb)
+                    try:
+                        replace_executable_safely(target_exe, staged_rb, max_wait_seconds=10.0, keep_backup=False)
+                    finally:
+                        _safe_remove(staged_rb)
+                else:
+                    _clear_readonly_if_needed(target_exe)
+                    _clear_readonly_if_needed(rollback_src)
+                    os.replace(rollback_src, target_exe)
+                self._step3_replaced = False
+                self._backup_exe_path = None
+            except Exception as e:
+                QMessageBox.critical(
+                    self,
+                    "Restore Failed",
+                    f"Could not roll back to the previous application version:\n{e}",
+                )
+                return
+
+        if not os.path.exists(target_exe):
+            QMessageBox.critical(
+                self,
+                "Restore Failed",
+                f"Could not find the application executable to restore:\n{target_exe}",
             )
             return
         try:
@@ -2378,9 +3307,10 @@ def run_updater_mode(manifest_path: str, icon_path: Optional[str] = None) -> int
 
     try:
         with open(manifest_path, "r", encoding="utf-8") as f:
-            manifest = json.load(f)
+            raw_manifest = json.load(f)
+        manifest = validate_updater_manifest(raw_manifest, strict_paths=True)
     except Exception as e:
-        logger.error(f"Failed to read updater manifest: {e}", exc_info=True)
+        logger.error(f"Failed to read or validate updater manifest: {e}", exc_info=True)
         QMessageBox.critical(None, "Update Error", f"Invalid update manifest:\n{e}")
         return 1
 

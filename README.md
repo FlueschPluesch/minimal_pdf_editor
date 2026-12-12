@@ -1,4 +1,4 @@
-# PDF Editor
+# Minimal PDF Editor
 
 A fully standalone, cross-platform PDF Editor application written in Python and PyQt6. This powerful tool allows you to deeply modify existing PDF documents, freely draw and add graphics, and manage pages directly on your device.
 
@@ -22,14 +22,17 @@ A fully standalone, cross-platform PDF Editor application written in Python and 
 
 ## Requirements
 
-The app runs on Python 3.10+ and requires the following libraries:
+The app runs on Python 3.10+ and uses pinned dependencies in `requirements.txt`:
 - `PyQt6` (for the graphical user interface)
 - `PyMuPDF` (for the deep PDF backend manipulation)
+- `Pillow` (for multi-resolution icon conversion during builds)
 - `pyinstaller` (only needed if you wish to compile standalone executables)
+
+Release metadata (`version`, `build_number`, `year`) is tracked in `version.json` as the single source of truth.
 
 ## Building from Source
 
-We provide fully automated build scripts for Windows, macOS, and Linux that will automatically create an isolated environment, install the necessary dependencies, and package the application into a single executable file.
+We provide automated build scripts for Windows, macOS, and Linux that create an isolated virtual environment, install the pinned dependencies from `requirements.txt`, and package the application into a single executable file.
 
 ### Windows
 1. Open PowerShell.
@@ -37,7 +40,10 @@ We provide fully automated build scripts for Windows, macOS, and Linux that will
    ```powershell
    .\build.ps1
    ```
-3. You will find your standalone `PDF Editor.exe` in the newly created `dist/` directory.
+   Optional flags:
+   - `-Force`: forcefully close any running `Minimal_PDF_Editor` instance before building.
+   - `-UpgradeDeps`: upgrade packages when installing `requirements.txt`.
+3. You will find your standalone `Minimal_PDF_Editor.exe` in the newly created `dist/` directory.
 
 ### macOS / Linux
 1. Open your Terminal.
@@ -45,11 +51,11 @@ We provide fully automated build scripts for Windows, macOS, and Linux that will
    ```bash
    chmod +x build.sh
    ```
-3. Run the script:
+3. Run the script (optionally pass `--upgrade-deps` to upgrade packages):
    ```bash
    ./build.sh
    ```
-4. You will find your executable (or `.app` bundle on Mac) in the `dist/` directory.
+4. You will find your `Minimal_PDF_Editor` executable (or `.app` bundle on macOS) in the `dist/` directory.
 
 ## License
 

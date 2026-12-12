@@ -1,10 +1,13 @@
+import atexit
 import hashlib
 import http.client
 import http.server
 import json
 import os
+import shutil
 import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -13,18 +16,59 @@ import time
 import unittest
 from unittest import mock
 
+# Isolate TEMP/TMP/LOCALAPPDATA BEFORE importing main so module-level logging and QSettings
+# NEVER touch the user's real log.txt or registry settings (TST-02).
+_TEST_ENV_ROOT = tempfile.mkdtemp(prefix="mpe_test_isolated_")
+_TEST_TEMP_DIR = os.path.join(_TEST_ENV_ROOT, "temp")
+_TEST_LOCALAPPDATA_DIR = os.path.join(_TEST_ENV_ROOT, "localappdata")
+_TEST_QSETTINGS_DIR = os.path.join(_TEST_ENV_ROOT, "qsettings")
+os.makedirs(_TEST_TEMP_DIR, exist_ok=True)
+os.makedirs(_TEST_LOCALAPPDATA_DIR, exist_ok=True)
+os.makedirs(_TEST_QSETTINGS_DIR, exist_ok=True)
+os.environ["TEMP"] = _TEST_TEMP_DIR
+os.environ["TMP"] = _TEST_TEMP_DIR
+os.environ["TMPDIR"] = _TEST_TEMP_DIR
+os.environ["LOCALAPPDATA"] = _TEST_LOCALAPPDATA_DIR
+os.environ["XDG_DATA_HOME"] = _TEST_LOCALAPPDATA_DIR
+
+
+def _cleanup_test_env_root():
+    import logging
+
+    logging.shutdown()
+    shutil.rmtree(_TEST_ENV_ROOT, ignore_errors=True)
+
+
+atexit.register(_cleanup_test_env_root)
+
 # Ensure project root is on sys.path
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-import fitz
-from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt
+import pymupdf as fitz
+from PyQt6.QtCore import QEvent, QPointF, QRectF, QSettings, Qt
 from PyQt6.QtGui import QCloseEvent, QColor, QImage, QKeyEvent, QPixmap
 from PyQt6.QtWidgets import QApplication
 
+QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, _TEST_QSETTINGS_DIR)
+
 import main as app_main
 import updater
+
+
+def _make_minimal_pe(
+    payload: bytes = b"", machine: int = 0x8664, characteristics: int = 0x0022
+) -> bytes:
+    """Build a minimal valid Windows PE/COFF executable image for testing."""
+    dos = bytearray(64)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 64)  # e_lfanew = 64
+    coff = bytearray(20)
+    struct.pack_into("<H", coff, 0, machine)
+    struct.pack_into("<H", coff, 18, characteristics)
+    return bytes(dos) + b"PE\x00\x00" + bytes(coff) + payload
 
 
 class _MockHTTPHandler(http.server.BaseHTTPRequestHandler):
@@ -133,10 +177,22 @@ class TestVersionComparison(unittest.TestCase):
         self.assertEqual(updater.compare_versions("Unknown", "V2.5.0"), 1)
         self.assertEqual(updater.compare_versions("", "V2.5.0"), 1)
         self.assertEqual(updater.compare_versions(None, "V2.5.0"), 1)
-        self.assertEqual(updater.compare_versions("V2.5.0", ""), 0)
+        self.assertIsNone(updater.compare_versions("V2.5.0", ""))
         self.assertEqual(updater.compare_versions("Windows-Release", "V2.5.0"), 1)
-        self.assertEqual(updater.compare_versions("V2.5.0", "Windows-Release"), 0)
+        self.assertIsNone(updater.compare_versions("V2.5.0", "Windows-Release"))
         self.assertEqual(updater.compare_versions("Windows-Release", "Windows-Release"), 0)
+
+    def test_semver_prerelease_hyphen_and_empty_token_rules(self):
+        # SemVer splits prerelease on '.' only; hyphen is valid inside an identifier
+        self.assertNotEqual(
+            updater.parse_version("1.0.0-alpha-1"),
+            updater.parse_version("1.0.0-alpha.1"),
+        )
+        # Numeric prerelease identifier has lower precedence than non-numeric '-1'
+        self.assertEqual(updater.compare_versions("1.0.0-1", "1.0.0--1"), 1)
+        # Empty dot-separated prerelease token is invalid
+        self.assertIsNone(updater.parse_version("1.0.0-alpha..1"))
+        self.assertIsNone(updater.parse_version("1.0.0-.1"))
 
 
 class TestGitHubUrlAndAssetSelection(unittest.TestCase):
@@ -152,6 +208,16 @@ class TestGitHubUrlAndAssetSelection(unittest.TestCase):
         self.assertFalse(updater.is_safe_github_url("https://evil.example.com/Minimal_PDF_Editor.exe"))
         self.assertFalse(updater.is_safe_github_url("javascript:alert(1)"))
         self.assertFalse(updater.is_safe_github_url(""))
+        # UPD-03: reject arbitrary GitHub repos and wildcard *.githubusercontent.com hosts
+        self.assertFalse(
+            updater.is_safe_github_url("https://github.com/attacker/evil/releases/download/v1/app.exe")
+        )
+        self.assertFalse(
+            updater.is_safe_github_url("https://raw.githubusercontent.com/attacker/evil/main/app.exe")
+        )
+        self.assertFalse(
+            updater.is_safe_github_url("https://gist.githubusercontent.com/attacker/123/raw/app.exe")
+        )
         self.assertTrue(
             updater.is_safe_github_url("http://127.0.0.1:8080/app.exe", allow_insecure_local=True)
         )
@@ -190,15 +256,32 @@ class TestGitHubUrlAndAssetSelection(unittest.TestCase):
                 "digest": "sha256:not-a-valid-hex",
             },
             {
-                "name": "Fallback_Editor.exe",
-                "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Fallback_Editor.exe",
+                "name": "unrelated_helper.exe",
+                "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/unrelated_helper.exe",
+                "size": True,
+            },
+            {
+                "name": "Minimal_PDF_Editor_x64.exe",
+                "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Minimal_PDF_Editor_x64.exe",
                 "digest": "sha256:short",
+                "size": True,
             },
         ]
         chosen = updater.select_windows_exe_asset(assets)
         self.assertIsNotNone(chosen)
-        self.assertEqual(chosen["name"], "Fallback_Editor.exe")
+        self.assertEqual(chosen["name"], "Minimal_PDF_Editor_x64.exe")
         self.assertIsNone(chosen["sha256"])
+        # UPD-18: boolean size must not be accepted as int(True)==1
+        self.assertIsNone(chosen["size"])
+
+        # Unrelated .exe alone must NOT be blindly selected on fallback
+        unrelated_only = [
+            {
+                "name": "some_other_tool.exe",
+                "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/some_other_tool.exe",
+            }
+        ]
+        self.assertIsNone(updater.select_windows_exe_asset(unrelated_only))
 
     def test_select_windows_exe_asset_none_when_no_exe(self):
         assets = [
@@ -233,41 +316,110 @@ class TestFetchLatestRelease(unittest.TestCase):
         routes = {
             "/latest": (200, {"Content-Type": "application/json"}, good_payload),
             "/404": (404, {}, b'{"message":"Not Found"}'),
-            "/403": (403, {}, b'{"message":"API rate limit exceeded"}'),
+            "/403": (403, {"X-RateLimit-Remaining": "0"}, b'{"message":"API rate limit exceeded"}'),
+            "/403_proxy": (403, {}, b'{"message":"Blocked by corporate firewall"}'),
             "/badjson": (200, {"Content-Type": "application/json"}, b"{invalid json"),
             "/notag": (200, {"Content-Type": "application/json"}, b'{"name":"No tag"}'),
         }
 
         with _LocalTestServer(routes) as srv:
-            info = updater.fetch_latest_release("V2.5.0", api_url=f"{srv.base_url}/latest")
+            info = updater.fetch_latest_release(
+                "V2.5.0", api_url=f"{srv.base_url}/latest", allow_insecure_local=True
+            )
             self.assertTrue(info.is_update_available)
             self.assertEqual(info.tag_name, "V2.6.0")
             self.assertEqual(info.windows_asset_name, "Minimal_PDF_Editor.exe")
             self.assertEqual(info.windows_asset_sha256, "b" * 64)
 
-            same = updater.fetch_latest_release("V2.6.0", api_url=f"{srv.base_url}/latest")
+            same = updater.fetch_latest_release(
+                "V2.6.0", api_url=f"{srv.base_url}/latest", allow_insecure_local=True
+            )
             self.assertFalse(same.is_update_available)
             self.assertEqual(same.comparison, 0)
 
-            newer_local = updater.fetch_latest_release("V2.7.0", api_url=f"{srv.base_url}/latest")
+            newer_local = updater.fetch_latest_release(
+                "V2.7.0", api_url=f"{srv.base_url}/latest", allow_insecure_local=True
+            )
             self.assertFalse(newer_local.is_update_available)
             self.assertEqual(newer_local.comparison, -1)
 
             with self.assertRaisesRegex(updater.UpdateCheckError, "No published releases"):
-                updater.fetch_latest_release("V2.5.0", api_url=f"{srv.base_url}/404")
+                updater.fetch_latest_release(
+                    "V2.5.0", api_url=f"{srv.base_url}/404", allow_insecure_local=True
+                )
 
             with self.assertRaisesRegex(updater.UpdateCheckError, "rate limit"):
-                updater.fetch_latest_release("V2.5.0", api_url=f"{srv.base_url}/403")
+                updater.fetch_latest_release(
+                    "V2.5.0", api_url=f"{srv.base_url}/403", allow_insecure_local=True
+                )
+
+            # UPD-17: Non-rate-limit HTTP 403 must NOT falsely say "rate limit exceeded"
+            with self.assertRaises(updater.UpdateCheckError) as ctx_proxy:
+                updater.fetch_latest_release(
+                    "V2.5.0", api_url=f"{srv.base_url}/403_proxy", allow_insecure_local=True
+                )
+            self.assertNotIn("rate limit", str(ctx_proxy.exception).lower())
+            self.assertIn("403", str(ctx_proxy.exception))
 
             with self.assertRaisesRegex(updater.UpdateCheckError, "invalid JSON"):
-                updater.fetch_latest_release("V2.5.0", api_url=f"{srv.base_url}/badjson")
+                updater.fetch_latest_release(
+                    "V2.5.0", api_url=f"{srv.base_url}/badjson", allow_insecure_local=True
+                )
 
             with self.assertRaisesRegex(updater.UpdateCheckError, "version tag"):
-                updater.fetch_latest_release("V2.5.0", api_url=f"{srv.base_url}/notag")
+                updater.fetch_latest_release(
+                    "V2.5.0", api_url=f"{srv.base_url}/notag", allow_insecure_local=True
+                )
 
+    def test_fetch_default_api_url_mocked_and_companion_sha256(self):
+        """TST-01 + UPD-06: Default GitHub API URL works offline via mock, including companion .sha256 fallback."""
+        companion_hash = "d" * 64
+        release_json = json.dumps(
+            {
+                "tag_name": "V2.7.0",
+                "name": "V2.7.0",
+                "html_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/tag/V2.7.0",
+                "body": "Release notes",
+                "assets": [
+                    {
+                        "name": "Minimal_PDF_Editor.exe",
+                        "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.7.0/Minimal_PDF_Editor.exe",
+                        "size": 12345,
+                    },
+                    {
+                        "name": "Minimal_PDF_Editor.exe.sha256",
+                        "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.7.0/Minimal_PDF_Editor.exe.sha256",
+                    },
+                ],
+            }
+        ).encode("utf-8")
+
+        def _fake_open(req, timeout=15):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.geturl.return_value = url
+            if url.endswith(".sha256"):
+                resp.read.return_value = f"{companion_hash}  Minimal_PDF_Editor.exe\n".encode("utf-8")
+            else:
+                resp.read.return_value = release_json
+            return resp
+
+        fake_opener = mock.MagicMock()
+        fake_opener.open.side_effect = _fake_open
+        with mock.patch.object(updater.urllib.request, "build_opener", return_value=fake_opener):
+            info = updater.fetch_latest_release("V2.6.0")
+        self.assertTrue(info.is_update_available)
+        self.assertEqual(info.tag_name, "V2.7.0")
+        self.assertEqual(info.windows_asset_sha256, companion_hash)
+
+    @unittest.skipUnless(
+        os.environ.get("RUN_LIVE_GITHUB_TESTS"),
+        "Live GitHub network test disabled by default; set RUN_LIVE_GITHUB_TESTS=1 to run.",
+    )
     def test_live_github_repo_release_fetch(self):
         info = updater.fetch_latest_release("V2.4.0")
-        self.assertTrue(info.tag_name.startswith("V"))
+        self.assertTrue(info.tag_name.lower().startswith("v"))
         self.assertTrue(info.is_update_available)
         self.assertEqual(info.windows_asset_name, "Minimal_PDF_Editor.exe")
         self.assertTrue(info.windows_download_url.startswith("https://github.com/"))
@@ -275,7 +427,7 @@ class TestFetchLatestRelease(unittest.TestCase):
 
 class TestDownloadAndReplace(unittest.TestCase):
     def test_download_valid_exe_with_sha256_and_progress(self):
-        fake_exe = b"MZ" + (b"\x90" * 200_000)
+        fake_exe = _make_minimal_pe(b"\x90" * 200_000)
         sha = hashlib.sha256(fake_exe).hexdigest()
         progress_events = []
 
@@ -315,10 +467,11 @@ class TestDownloadAndReplace(unittest.TestCase):
 
             # Non-PE (HTML) file must fail & clean up
             html_dest = os.path.join(tmp, "html.exe")
-            with self.assertRaisesRegex(updater.UpdateStepError, "not a valid Windows executable"):
+            with self.assertRaisesRegex(updater.UpdateStepError, "valid Windows executable"):
                 updater.download_file_with_progress(
                     f"{srv.base_url}/html_error.exe",
                     html_dest,
+                    expected_sha256=hashlib.sha256(b"<html>Error 500</html>").hexdigest(),
                     allow_insecure_local=True,
                 )
             self.assertFalse(os.path.exists(html_dest))
@@ -329,6 +482,7 @@ class TestDownloadAndReplace(unittest.TestCase):
                 updater.download_file_with_progress(
                     f"{srv.base_url}/empty.exe",
                     empty_dest,
+                    expected_sha256=hashlib.sha256(b"").hexdigest(),
                     allow_insecure_local=True,
                 )
             self.assertFalse(os.path.exists(empty_dest))
@@ -339,6 +493,7 @@ class TestDownloadAndReplace(unittest.TestCase):
                 updater.download_file_with_progress(
                     f"{srv.base_url}/Minimal_PDF_Editor.exe",
                     cancel_dest,
+                    expected_sha256=sha,
                     cancel_check=lambda: True,
                     allow_insecure_local=True,
                 )
@@ -349,6 +504,7 @@ class TestDownloadAndReplace(unittest.TestCase):
                 updater.download_file_with_progress(
                     "http://evil.example.com/Minimal_PDF_Editor.exe",
                     os.path.join(tmp, "evil.exe"),
+                    expected_sha256=sha,
                     allow_insecure_local=False,
                 )
 
@@ -356,8 +512,8 @@ class TestDownloadAndReplace(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, "Minimal_PDF_Editor.exe")
             staged = os.path.join(tmp, ".Minimal_PDF_Editor.exe.update.tmp")
-            old_bytes = b"MZ_OLD_VERSION_BINARY"
-            new_bytes = b"MZ_NEW_VERSION_BINARY_V2"
+            old_bytes = _make_minimal_pe(b"OLD_VERSION_BINARY")
+            new_bytes = _make_minimal_pe(b"NEW_VERSION_BINARY_V2")
 
             with open(target, "wb") as f:
                 f.write(old_bytes)
@@ -372,7 +528,7 @@ class TestDownloadAndReplace(unittest.TestCase):
 
             # Test 1: Transient failure -> rollback -> retry succeeds!
             staged_retry = os.path.join(tmp, ".staged_retry.tmp")
-            retry_bytes = b"MZ_RETRY_SUCCEEDED"
+            retry_bytes = _make_minimal_pe(b"RETRY_SUCCEEDED")
             with open(staged_retry, "wb") as f:
                 f.write(retry_bytes)
 
@@ -394,7 +550,7 @@ class TestDownloadAndReplace(unittest.TestCase):
             # Test 2: Persistent failure on staged swap -> must roll back original target intact!
             staged2 = os.path.join(tmp, ".staged2.tmp")
             with open(staged2, "wb") as f:
-                f.write(b"MZ_SHOULD_FAIL")
+                f.write(_make_minimal_pe(b"SHOULD_FAIL"))
 
             def always_fail_staged(src, dst):
                 if src == staged2:
@@ -493,6 +649,7 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
                         "name": "Minimal_PDF_Editor.exe",
                         "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Minimal_PDF_Editor.exe",
                         "size": 65000000,
+                        "digest": "sha256:" + ("c" * 64),
                     }
                 ],
             }
@@ -506,6 +663,7 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
                 platform_system="Windows",
                 is_frozen=True,
                 api_url=f"{srv.base_url}/latest",
+                allow_insecure_local=True,
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertIn("V2.5.0", dlg.lbl_current_val.text())
@@ -535,6 +693,7 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
                         "name": "Minimal_PDF_Editor.exe",
                         "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Minimal_PDF_Editor.exe",
                         "size": 65000000,
+                        "digest": "sha256:" + ("c" * 64),
                     }
                 ],
             }
@@ -548,6 +707,7 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
                 platform_system="Windows",
                 is_frozen=False,
                 api_url=f"{srv.base_url}/latest",
+                allow_insecure_local=True,
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertFalse(dlg.btn_update.isHidden())
@@ -563,6 +723,7 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
                     {
                         "name": "Minimal_PDF_Editor.exe",
                         "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Minimal_PDF_Editor.exe",
+                        "digest": "sha256:" + ("c" * 64),
                     }
                 ],
             }
@@ -576,6 +737,7 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
                 platform_system="Linux",
                 is_frozen=True,
                 api_url=f"{srv.base_url}/latest",
+                allow_insecure_local=True,
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertTrue(dlg.btn_update.isHidden())
@@ -598,6 +760,7 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
                 platform_system="Windows",
                 is_frozen=True,
                 api_url=f"{srv.base_url}/latest",
+                allow_insecure_local=True,
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertTrue(dlg.btn_update.isHidden())
@@ -612,6 +775,7 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
                 platform_system="Windows",
                 is_frozen=True,
                 api_url=f"{srv.base_url}/fail",
+                allow_insecure_local=True,
             )
             self.assertTrue(_process_events_until(lambda: dlg_err.lbl_latest_val.text() == "Unavailable"))
             self.assertTrue(dlg_err.btn_update.isHidden())
@@ -818,7 +982,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         _get_qapp()
 
     def test_graphical_auto_update_all_four_steps(self):
-        new_exe_bytes = b"MZ" + b"NEW_RELEASE_EXE_CONTENT" * 2000
+        new_exe_bytes = _make_minimal_pe(b"NEW_RELEASE_EXE_CONTENT" * 2000)
         new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
 
         with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
@@ -826,7 +990,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         ) as srv:
             target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
             with open(target_exe, "wb") as f:
-                f.write(b"MZ_OLD_EXE_CONTENT")
+                f.write(_make_minimal_pe(b"OLD_EXE_CONTENT"))
 
             ready_file = os.path.join(tmp, "ready.flag")
             ack_file = os.path.join(tmp, "ack.flag")
@@ -901,7 +1065,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             {"/broken.exe": (500, {}, b"Server Error")}
         ) as srv:
             target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
-            old_bytes = b"MZ_INTACT_ORIGINAL"
+            old_bytes = _make_minimal_pe(b"INTACT_ORIGINAL")
             with open(target_exe, "wb") as f:
                 f.write(old_bytes)
 
@@ -909,6 +1073,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                 "target_exe": target_exe,
                 "download_url": f"{srv.base_url}/broken.exe",
                 "asset_name": "Minimal_PDF_Editor.exe",
+                "expected_sha256": "a" * 64,
                 "current_version": "V2.5.0",
                 "new_version": "V2.6.0",
                 "pids_to_wait": [],
@@ -944,7 +1109,8 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             win.close()
 
     def test_graphical_auto_update_retry_after_transient_failure(self):
-        new_exe_bytes = b"MZ" + b"RETRIED_EXE" * 500
+        new_exe_bytes = _make_minimal_pe(b"RETRIED_EXE" * 500)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
         attempts = {"count": 0}
 
         class _FlakyHandler(http.server.BaseHTTPRequestHandler):
@@ -971,13 +1137,14 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
                 with open(target_exe, "wb") as f:
-                    f.write(b"MZ_OLD")
+                    f.write(_make_minimal_pe(b"OLD"))
                 ack_file = os.path.join(tmp, "ack.flag")
 
                 manifest = {
                     "target_exe": target_exe,
                     "download_url": f"http://127.0.0.1:{port}/Minimal_PDF_Editor.exe",
                     "asset_name": "Minimal_PDF_Editor.exe",
+                    "expected_sha256": new_sha,
                     "current_version": "V2.5.0",
                     "new_version": "V2.6.0",
                     "pids_to_wait": [],
@@ -1087,6 +1254,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                 platform_system="Windows",
                 is_frozen=True,
                 api_url=f"{srv.base_url}/slow",
+                allow_insecure_local=True,
             )
             dlg.show()
             _get_qapp().processEvents()
@@ -1099,18 +1267,20 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
 
     def test_auto_update_window_auto_close_after_worker_deleted(self):
         """Regression test: auto_close_ms timer firing after worker.deleteLater() must close cleanly."""
-        new_exe_bytes = b"MZ" + b"AUTOCLOSE_TEST" * 500
+        new_exe_bytes = _make_minimal_pe(b"AUTOCLOSE_TEST" * 500)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
         with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
             {"/Minimal_PDF_Editor.exe": (200, {}, new_exe_bytes)}
         ) as srv:
             target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
             with open(target_exe, "wb") as f:
-                f.write(b"MZ_OLD")
+                f.write(_make_minimal_pe(b"OLD"))
             ack_file = os.path.join(tmp, "ack.flag")
             manifest = {
                 "target_exe": target_exe,
                 "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
                 "asset_name": "Minimal_PDF_Editor.exe",
+                "expected_sha256": new_sha,
                 "current_version": "V2.5.0",
                 "new_version": "V2.6.0",
                 "pids_to_wait": [],
@@ -1275,10 +1445,12 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, "Minimal_PDF_Editor.exe")
             staged = os.path.join(tmp, ".staged.tmp")
+            old_pe = _make_minimal_pe(b"OLD_RO")
+            new_pe = _make_minimal_pe(b"NEW_RW")
             with open(target, "wb") as f:
-                f.write(b"MZ_OLD_RO")
+                f.write(old_pe)
             with open(staged, "wb") as f:
-                f.write(b"MZ_NEW_RW")
+                f.write(new_pe)
             os.chmod(target, stat.S_IREAD)
 
             self.assertTrue(updater.is_file_writable_unlocked(target))
@@ -1287,7 +1459,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             updater.replace_executable_safely(target, staged, max_wait_seconds=2.0)
             self.assertFalse(os.path.exists(target + ".old.bak"))
             with open(target, "rb") as f:
-                self.assertEqual(f.read(), b"MZ_NEW_RW")
+                self.assertEqual(f.read(), new_pe)
 
     def test_wait_for_pids_reports_other_open_instance(self):
         """When parent PIDs exit but target_exe remains locked, status_callback must notify user."""
@@ -1305,15 +1477,22 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         self.assertIn("Another window", statuses[0])
 
     def test_download_blocks_http_downgrade_redirect_and_size_mismatch_and_incomplete_read(self):
-        """Verify _SafeRedirectHandler blocks HTTP downgrade and size mismatch / IncompleteRead fail cleanly."""
-        fake_exe = b"MZ" + b"X" * 5000
+        """Verify _SafeRedirectHandler blocks HTTP downgrade & cross-host HTTPS, and size mismatch / IncompleteRead fail cleanly."""
+        fake_exe = _make_minimal_pe(b"X" * 5000)
+        fake_sha = hashlib.sha256(fake_exe).hexdigest()
 
         with tempfile.TemporaryDirectory() as tmp:
-            # 1. _SafeRedirectHandler blocks https -> http downgrade before following
+            # 1a. _SafeRedirectHandler blocks https -> http downgrade before following
             handler = updater._SafeRedirectHandler(allow_insecure_local=False)
             req = updater.urllib.request.Request("https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Minimal_PDF_Editor.exe")
             with self.assertRaisesRegex(updater.UpdateStepError, "Blocked insecure redirect"):
                 handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example.com/app.exe")
+
+            # 1b. UPD-03: _SafeRedirectHandler blocks cross-host HTTPS redirects to arbitrary hosts
+            with self.assertRaisesRegex(updater.UpdateStepError, "Blocked insecure redirect"):
+                handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example.com/app.exe")
+            with self.assertRaisesRegex(updater.UpdateStepError, "Blocked insecure redirect"):
+                handler.redirect_request(req, None, 302, "Found", {}, "https://raw.githubusercontent.com/evil/repo/main/app.exe")
 
             # 2. expected_size mismatch caught even when server omits Content-Length
             class _NoLengthHandler(http.server.BaseHTTPRequestHandler):
@@ -1335,6 +1514,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                         f"http://127.0.0.1:{port}/app.exe",
                         dest,
                         expected_size=len(fake_exe) + 1024,
+                        expected_sha256=fake_sha,
                         allow_insecure_local=True,
                     )
                 self.assertFalse(os.path.exists(dest))
@@ -1356,6 +1536,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                     updater.download_file_with_progress(
                         "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Minimal_PDF_Editor.exe",
                         dest2,
+                        expected_sha256=fake_sha,
                     )
             self.assertFalse(os.path.exists(dest2))
 
@@ -1379,18 +1560,20 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
 
     def test_auto_update_window_reports_failed_ack_accurately(self):
         """If updated app writes 'failed' into ack_file, Step 4 must not falsely claim session was restored."""
-        new_exe_bytes = b"MZ" + b"ACK_FAIL_TEST" * 500
+        new_exe_bytes = _make_minimal_pe(b"ACK_FAIL_TEST" * 500)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
         with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
             {"/Minimal_PDF_Editor.exe": (200, {}, new_exe_bytes)}
         ) as srv:
             target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
             with open(target_exe, "wb") as f:
-                f.write(b"MZ_OLD")
+                f.write(_make_minimal_pe(b"OLD"))
             ack_file = os.path.join(tmp, "ack.flag")
             manifest = {
                 "target_exe": target_exe,
                 "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
                 "asset_name": "Minimal_PDF_Editor.exe",
+                "expected_sha256": new_sha,
                 "current_version": "V2.5.0",
                 "new_version": "V2.6.0",
                 "pids_to_wait": [],
@@ -1445,12 +1628,14 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
+                old_pe = _make_minimal_pe(b"OLD_SAFE")
                 with open(target_exe, "wb") as f:
-                    f.write(b"MZ_OLD_SAFE")
+                    f.write(old_pe)
                 manifest = {
                     "target_exe": target_exe,
                     "download_url": f"http://127.0.0.1:{port}/slow.exe",
                     "asset_name": "Minimal_PDF_Editor.exe",
+                    "expected_sha256": "a" * 64,
                     "current_version": "V2.5.0",
                     "new_version": "V2.6.0",
                     "pids_to_wait": [],
@@ -1468,7 +1653,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                 self.assertFalse(win.btn_restore.isHidden())
                 self.assertEqual(win.btn_restore.objectName(), "primaryButton")
                 with open(target_exe, "rb") as f:
-                    self.assertEqual(f.read(), b"MZ_OLD_SAFE")
+                    self.assertEqual(f.read(), old_pe)
                 win.close()
         finally:
             release_stream.set()
@@ -1544,12 +1729,14 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
+                old_pe = _make_minimal_pe(b"OLD_ESCAPE_SAFE")
                 with open(target_exe, "wb") as f:
-                    f.write(b"MZ_OLD_ESCAPE_SAFE")
+                    f.write(old_pe)
                 manifest = {
                     "target_exe": target_exe,
                     "download_url": f"http://127.0.0.1:{port}/slow.exe",
                     "asset_name": "Minimal_PDF_Editor.exe",
+                    "expected_sha256": "a" * 64,
                     "current_version": "V2.5.0",
                     "new_version": "V2.6.0",
                     "pids_to_wait": [],
@@ -1590,7 +1777,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                 self.assertFalse(win.btn_restore.isHidden())
                 self.assertEqual(win.btn_restore.objectName(), "primaryButton")
                 with open(target_exe, "rb") as f:
-                    self.assertEqual(f.read(), b"MZ_OLD_ESCAPE_SAFE")
+                    self.assertEqual(f.read(), old_pe)
 
                 # Once finished, Escape closes the dialog cleanly
                 esc_after = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
@@ -1658,7 +1845,8 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
 
     def test_auto_update_window_escape_and_close_ignored_during_step3(self):
         """Regression test: Escape, window-X, and reject() during Step 3 must be ignored without cancelling or closing."""
-        new_exe_bytes = b"MZ" + b"STEP3_GUARD_TEST" * 500
+        new_exe_bytes = _make_minimal_pe(b"STEP3_GUARD_TEST" * 500)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
         step3_entered = threading.Event()
         release_step3 = threading.Event()
         real_replace = updater.replace_executable_safely
@@ -1673,12 +1861,13 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         ) as srv:
             target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
             with open(target_exe, "wb") as f:
-                f.write(b"MZ_OLD_STEP3")
+                f.write(_make_minimal_pe(b"OLD_STEP3"))
             ack_file = os.path.join(tmp, "ack.flag")
             manifest = {
                 "target_exe": target_exe,
                 "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
                 "asset_name": "Minimal_PDF_Editor.exe",
+                "expected_sha256": new_sha,
                 "current_version": "V2.5.0",
                 "new_version": "V2.6.0",
                 "pids_to_wait": [],
@@ -1738,7 +1927,8 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
 
     def test_auto_update_window_escape_and_close_ignored_during_step4(self):
         """Regression test: Escape and window-X during Step 4 must be ignored without 'Cancelling update...' or premature close."""
-        new_exe_bytes = b"MZ" + b"STEP4_GUARD_TEST" * 500
+        new_exe_bytes = _make_minimal_pe(b"STEP4_GUARD_TEST" * 500)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
         step4_entered = threading.Event()
 
         with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
@@ -1746,12 +1936,13 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         ) as srv:
             target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
             with open(target_exe, "wb") as f:
-                f.write(b"MZ_OLD_STEP4")
+                f.write(_make_minimal_pe(b"OLD_STEP4"))
             ack_file = os.path.join(tmp, "ack.flag")
             manifest = {
                 "target_exe": target_exe,
                 "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
                 "asset_name": "Minimal_PDF_Editor.exe",
+                "expected_sha256": new_sha,
                 "current_version": "V2.5.0",
                 "new_version": "V2.6.0",
                 "pids_to_wait": [],
@@ -1855,62 +2046,89 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                     win.close()
 
     def test_auto_update_window_cancel_during_pause_before_step3_aborts_cleanly(self):
-        """Regression test: Cancelling during the visual pause between Step 2 and Step 3 aborts before replacing the .exe."""
-        new_exe_bytes = b"MZ" + b"PAUSE_CANCEL_TEST" * 500
+        """Regression test (TST-03 deterministic): Cancelling during pause between Step 2 and Step 3 aborts before replacing the .exe."""
+        new_exe_bytes = _make_minimal_pe(b"PAUSE_CANCEL_TEST" * 500)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
+        pause_entered = threading.Event()
+        release_pause = threading.Event()
+        real_sleep = time.sleep
+        pause_calls = {"n": 0}
+
+        def _deterministic_pause_sleep(seconds):
+            # Step 1 pause is call #1; Step 2 pause (before Step 3) is call #2
+            if abs(seconds - 0.1234) < 1e-6:
+                pause_calls["n"] += 1
+                if pause_calls["n"] == 2:
+                    pause_entered.set()
+                    release_pause.wait(timeout=5.0)
+                    return
+                return
+            real_sleep(seconds)
+
         with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
             {"/Minimal_PDF_Editor.exe": (200, {}, new_exe_bytes)}
         ) as srv:
             target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
+            old_pe = _make_minimal_pe(b"OLD_PAUSE_SAFE")
             with open(target_exe, "wb") as f:
-                f.write(b"MZ_OLD_PAUSE_SAFE")
+                f.write(old_pe)
             manifest = {
                 "target_exe": target_exe,
                 "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
                 "asset_name": "Minimal_PDF_Editor.exe",
+                "expected_sha256": new_sha,
                 "current_version": "V2.5.0",
                 "new_version": "V2.6.0",
                 "pids_to_wait": [],
                 "session_dir": tmp,
                 "allow_insecure_local": True,
-                "visual_pause_seconds": 0.4,
+                "visual_pause_seconds": 0.1234,
             }
-            win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
-            win.show()
-            # Wait until Step 2 finishes and worker is inside the 0.4s visual pause before Step 3
-            self.assertTrue(
-                _process_events_until(
-                    lambda: win.step_rows[1].state == "done" and win.step_rows[2].state == "pending",
-                    timeout=5.0,
-                )
-            )
-            QApplication.sendEvent(
-                win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
-            )
-            _get_qapp().processEvents()
-            self.assertTrue(win.isVisible())
-            self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
-            self.assertTrue(win.isVisible())
-            self.assertEqual(win.lbl_header.text(), "Update Cancelled")
-            self.assertEqual(win.step_rows[1].state, "done")
-            self.assertEqual(win.step_rows[2].state, "error")
-            self.assertFalse(win.btn_restore.isHidden())
-            with open(target_exe, "rb") as f:
-                self.assertEqual(f.read(), b"MZ_OLD_PAUSE_SAFE")
-            win.close()
+            try:
+                with mock.patch.object(updater.time, "sleep", side_effect=_deterministic_pause_sleep):
+                    win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                    win.show()
+                    self.assertTrue(
+                        _process_events_until(
+                            lambda: pause_entered.is_set()
+                            and win.step_rows[1].state == "done"
+                            and win.step_rows[2].state == "pending",
+                            timeout=5.0,
+                        )
+                    )
+                    QApplication.sendEvent(
+                        win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+                    )
+                    _get_qapp().processEvents()
+                    self.assertTrue(win.isVisible())
+                    release_pause.set()
+                    self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
+                    self.assertTrue(win.isVisible())
+                    self.assertEqual(win.lbl_header.text(), "Update Cancelled")
+                    self.assertEqual(win.step_rows[1].state, "done")
+                    self.assertEqual(win.step_rows[2].state, "error")
+                    self.assertFalse(win.btn_restore.isHidden())
+                    with open(target_exe, "rb") as f:
+                        self.assertEqual(f.read(), old_pe)
+                    win.close()
+            finally:
+                release_pause.set()
 
     def test_auto_update_window_escape_during_step1_with_live_closing_pid_shows_restore(self):
-        """Regression test: Escape during Step 1 while the closing main app PID is still tearing down must still show 'Restore Previous App'."""
+        """Regression test (TST-03 deterministic): Escape during Step 1 while closing main app PID is alive shows Restore."""
         with tempfile.TemporaryDirectory() as tmp:
             target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
             with open(target_exe, "wb") as f:
-                f.write(b"MZ_OLD_LIVE_PID")
+                f.write(_make_minimal_pe(b"OLD_LIVE_PID"))
 
-            closing_app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.8)"])
+            # Long sleep terminated deterministically in finally so slow machines never race it
+            closing_app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
             try:
                 manifest = {
                     "target_exe": target_exe,
                     "download_url": "http://127.0.0.1:9/unused.exe",
                     "asset_name": "Minimal_PDF_Editor.exe",
+                    "expected_sha256": "a" * 64,
                     "current_version": "V2.5.0",
                     "new_version": "V2.6.0",
                     "pids_to_wait": [closing_app.pid],
@@ -1963,7 +2181,8 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
     def test_auto_update_window_enter_ignored_during_active_steps_and_activates_primary_on_failure(self):
         """Regression test: Enter/Return during Steps 1-2 must not cancel, and Enter on Update Failed must activate Retry (not Close)."""
         attempts = {"count": 0}
-        new_exe_bytes = b"MZ" + b"ENTER_RETRY_OK" * 500
+        new_exe_bytes = _make_minimal_pe(b"ENTER_RETRY_OK" * 500)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
         step2_started = threading.Event()
         release_step2 = threading.Event()
 
@@ -1992,12 +2211,13 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
                 with open(target_exe, "wb") as f:
-                    f.write(b"MZ_OLD_ENTER")
+                    f.write(_make_minimal_pe(b"OLD_ENTER"))
                 ack_file = os.path.join(tmp, "ack.flag")
                 manifest = {
                     "target_exe": target_exe,
                     "download_url": f"http://127.0.0.1:{port}/app.exe",
                     "asset_name": "Minimal_PDF_Editor.exe",
+                    "expected_sha256": new_sha,
                     "current_version": "V2.5.0",
                     "new_version": "V2.6.0",
                     "pids_to_wait": [],
@@ -2064,7 +2284,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             srv.server_close()
 
     def test_auto_update_window_pre_start_window_cancel_escape_and_x_do_not_write_ready_file(self):
-        """Regression test: Escape, window-X, and Cancel during the initial 50ms pre-start window close cleanly without signaling ready."""
+        """Regression test (TST-03 deterministic): Escape, window-X, and Cancel during pre-start close cleanly without signaling ready."""
         with tempfile.TemporaryDirectory() as tmp:
             for idx, mode in enumerate(("escape", "close", "cancel_btn")):
                 ready_file = os.path.join(tmp, f"ready_{idx}.flag")
@@ -2076,20 +2296,24 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                     "allow_insecure_local": True,
                 }
                 win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
-                win.show()
-                if mode == "escape":
-                    QApplication.sendEvent(
-                        win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
-                    )
-                elif mode == "close":
-                    close_ev = QCloseEvent()
-                    QApplication.sendEvent(win, close_ev)
-                    self.assertTrue(close_ev.isAccepted())
-                else:
-                    win.btn_cancel_or_close.click()
-                _get_qapp().processEvents()
-                time.sleep(0.08)
-                _get_qapp().processEvents()
+                # Use a deterministic longer start timer so slow CI machines never race 50ms
+                orig_start = win._start_timer.start
+                with mock.patch.object(win._start_timer, "start", side_effect=lambda _ms: orig_start(5000)):
+                    win.show()
+                    _get_qapp().processEvents()
+                    self.assertTrue(win._start_timer.isActive())
+                    if mode == "escape":
+                        QApplication.sendEvent(
+                            win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+                        )
+                    elif mode == "close":
+                        close_ev = QCloseEvent()
+                        QApplication.sendEvent(win, close_ev)
+                        self.assertTrue(close_ev.isAccepted())
+                    else:
+                        win.btn_cancel_or_close.click()
+                    _get_qapp().processEvents()
+                self.assertFalse(win._start_timer.isActive(), f"Pre-start {mode} left _start_timer active")
                 self.assertFalse(win.isVisible(), f"Pre-start {mode} left window visible")
                 self.assertFalse(os.path.exists(ready_file), f"Pre-start {mode} still wrote ready_file")
                 self.assertIsNone(win.worker)
@@ -2099,16 +2323,17 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         send_started = threading.Event()
         release_stream = threading.Event()
         req_count = {"n": 0}
+        first_body = _make_minimal_pe(b"S" * 5000)
+        first_sha = hashlib.sha256(first_body).hexdigest()
 
         class _RetryStreamHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 req_count["n"] += 1
                 if req_count["n"] == 1:
-                    body = b"MZ" + b"S" * 5000
                     self.send_response(200)
-                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Content-Length", str(len(first_body)))
                     self.end_headers()
-                    self.wfile.write(body)
+                    self.wfile.write(first_body)
                     return
                 self.send_response(200)
                 self.send_header("Content-Length", str(65536 * 20))
@@ -2133,11 +2358,12 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
                 with open(target_exe, "wb") as f:
-                    f.write(b"MZ_OLD_STEP3_RETRY")
+                    f.write(_make_minimal_pe(b"OLD_STEP3_RETRY"))
                 manifest = {
                     "target_exe": target_exe,
                     "download_url": f"http://127.0.0.1:{port}/app.exe",
                     "asset_name": "Minimal_PDF_Editor.exe",
+                    "expected_sha256": first_sha,
                     "current_version": "V2.5.0",
                     "new_version": "V2.6.0",
                     "pids_to_wait": [],
@@ -2188,6 +2414,533 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             release_stream.set()
             srv.shutdown()
             srv.server_close()
+
+
+class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
+    """Regression suite for audit findings UPD-01..UPD-18 and TST-04."""
+
+    def setUp(self):
+        _get_qapp()
+
+    def test_upd01_transient_rollback_failure_never_deletes_backup_on_retry(self):
+        """UPD-01: If rollback os.replace(backup, target) fails on iter 1, iter 2 must NOT delete backup_exe."""
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "Minimal_PDF_Editor.exe")
+            staged = os.path.join(tmp, ".staged.tmp")
+            backup = target + ".old.bak"
+            old_pe = _make_minimal_pe(b"ORIGINAL_EXECUTABLE_MUST_SURVIVE")
+            new_pe = _make_minimal_pe(b"NEW_EXECUTABLE_LOCKED")
+            with open(target, "wb") as f:
+                f.write(old_pe)
+            with open(staged, "wb") as f:
+                f.write(new_pe)
+
+            real_replace = os.replace
+            rollback_attempts = {"n": 0}
+
+            def flaky_replace(src, dst):
+                if src == staged:
+                    raise PermissionError("AV lock on staged")
+                if src == backup and dst == target:
+                    rollback_attempts["n"] += 1
+                    if rollback_attempts["n"] == 1:
+                        raise PermissionError("Transient AV lock on backup during first rollback")
+                return real_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=flaky_replace):
+                with self.assertRaises(updater.UpdateStepError):
+                    updater.replace_executable_safely(target, staged, max_wait_seconds=0.4)
+
+            # Original binary MUST still exist intact at target!
+            self.assertTrue(os.path.exists(target), "Original target_exe was permanently lost!")
+            with open(target, "rb") as f:
+                self.assertEqual(f.read(), old_pe)
+
+    def test_upd01_cross_directory_copy_failure_raises_step_error_and_cleans_up(self):
+        """UPD-01: Cross-directory staging failure cleans partial temp copy and raises UpdateStepError(2)."""
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as dst_dir:
+            target = os.path.join(dst_dir, "Minimal_PDF_Editor.exe")
+            staged = os.path.join(src_dir, "dl.exe")
+            with open(target, "wb") as f:
+                f.write(_make_minimal_pe(b"OLD"))
+            with open(staged, "wb") as f:
+                f.write(_make_minimal_pe(b"NEW"))
+
+            def partial_copy(s, d):
+                with open(d, "wb") as out:
+                    out.write(b"partial")
+                raise OSError("Disk full")
+
+            with mock.patch.object(updater.shutil, "copy2", side_effect=partial_copy):
+                with self.assertRaises(updater.UpdateStepError) as ctx:
+                    updater.replace_executable_safely(target, staged)
+                self.assertEqual(ctx.exception.step_index, 2)
+            self.assertFalse(os.path.exists(os.path.join(dst_dir, ".Minimal_PDF_Editor.exe.staged.tmp")))
+
+    def test_upd02_safe_path_validators_reject_traversal_outside_and_links(self):
+        """UPD-02: Shared path validators accept direct run_/session_ children and reject outside/traversal/links."""
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = os.path.join(tmp, "t")
+            local_root = os.path.join(tmp, "l")
+            os.makedirs(temp_root)
+            os.makedirs(local_root)
+            with mock.patch.dict(
+                os.environ,
+                {"TEMP": temp_root, "TMP": temp_root, "TMPDIR": temp_root, "LOCALAPPDATA": local_root, "XDG_DATA_HOME": local_root},
+            ):
+                upd_base = updater.get_updater_base_dir()
+                sess_base = updater.get_update_sessions_base_dir()
+                valid_run = os.path.join(upd_base, "run_123_abc")
+                valid_sess = os.path.join(sess_base, "session_123_abc")
+                valid_ack = os.path.join(valid_run, "restored_ack.flag")
+                os.makedirs(valid_run)
+                os.makedirs(valid_sess)
+
+                self.assertTrue(updater.is_safe_updater_run_dir(valid_run))
+                self.assertTrue(updater.is_safe_update_session_dir(valid_sess))
+                self.assertTrue(updater.is_safe_update_ack_path(valid_ack))
+
+                # Reject outside dirs, base dirs themselves, wrong prefix, nested subdirs, traversal
+                self.assertFalse(updater.is_safe_updater_run_dir(tmp))
+                self.assertFalse(updater.is_safe_updater_run_dir(upd_base))
+                self.assertFalse(updater.is_safe_updater_run_dir(os.path.join(upd_base, "other_dir")))
+                self.assertFalse(updater.is_safe_updater_run_dir(os.path.join(valid_run, "nested")))
+                self.assertFalse(updater.is_safe_updater_run_dir(os.path.join(upd_base, "run_1", "..", "..")))
+                self.assertFalse(updater.is_safe_update_session_dir(tmp))
+                self.assertFalse(updater.is_safe_update_session_dir(sess_base))
+                self.assertFalse(updater.is_safe_update_session_dir(os.path.join(sess_base, "other")))
+                self.assertFalse(updater.is_safe_update_ack_path(os.path.join(tmp, "ack.flag")))
+                self.assertFalse(updater.is_safe_update_ack_path(os.path.join(valid_run, "..", "evil.flag")))
+
+                # Symlink / junction check
+                with mock.patch.object(updater.os.path, "islink", return_value=True):
+                    self.assertFalse(updater.is_safe_updater_run_dir(valid_run))
+                    self.assertFalse(updater.is_safe_update_session_dir(valid_sess))
+                    self.assertFalse(updater.is_safe_update_ack_path(valid_ack))
+
+    def test_upd04_step4_failure_keeps_backup_and_restore_rolls_back_previous_binary(self):
+        """UPD-04: If Step 4 crashes (rc!=0), backup is retained and Restore Previous App rolls target_exe back before launching."""
+        old_exe_bytes = _make_minimal_pe(b"GOOD_OLD_V25_BINARY")
+        new_exe_bytes = _make_minimal_pe(b"BROKEN_NEW_V26_BINARY" * 200)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
+            {"/Minimal_PDF_Editor.exe": (200, {}, new_exe_bytes)}
+        ) as srv:
+            target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
+            with open(target_exe, "wb") as f:
+                f.write(old_exe_bytes)
+            ack_file = os.path.join(tmp, "ack.flag")
+            manifest = {
+                "target_exe": target_exe,
+                "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
+                "asset_name": "Minimal_PDF_Editor.exe",
+                "expected_sha256": new_sha,
+                "current_version": "V2.5.0",
+                "new_version": "V2.6.0",
+                "pids_to_wait": [],
+                "session_dir": tmp,
+                "ack_file": ack_file,
+                "allow_insecure_local": True,
+                "visual_pause_seconds": 0.0,
+                "restart_ack_timeout_seconds": 3.0,
+            }
+
+            launch_calls = []
+
+            def crashing_launch(exe, session_dir=None, ack_file=None, cleanup_dir=None):
+                with open(exe, "rb") as f:
+                    launch_calls.append(f.read())
+                p = mock.MagicMock()
+                p.poll.return_value = 1 if len(launch_calls) == 1 else None
+                return p
+
+            with mock.patch.object(updater, "launch_updated_app", side_effect=crashing_launch):
+                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win.show()
+                self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
+                self.assertEqual(win.step_rows[2].state, "done")
+                self.assertEqual(win.step_rows[3].state, "error")
+                # Backup must still exist after Step 4 failure!
+                self.assertTrue(os.path.exists(target_exe + ".old.bak"))
+                self.assertEqual(launch_calls[0], new_exe_bytes)
+
+                # Clicking Restore Previous App must roll back target_exe to old_exe_bytes BEFORE relaunching!
+                win.btn_restore.click()
+                _get_qapp().processEvents()
+                self.assertEqual(len(launch_calls), 2)
+                self.assertEqual(launch_calls[1], old_exe_bytes)
+                with open(target_exe, "rb") as f:
+                    self.assertEqual(f.read(), old_exe_bytes)
+                win.close()
+
+    def test_upd05_restore_session_fails_when_restore_state_fails(self):
+        """UPD-05: restore_editor_session must return False if items_state_json is malformed or restore_state fails."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_bytes = _create_sample_pdf_bytes()
+            pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
+            pdfs_dir = os.path.join(tmp, "pdfs")
+            os.makedirs(pdfs_dir)
+            with open(os.path.join(pdfs_dir, f"{pdf_hash}.pdf"), "wb") as f:
+                f.write(pdf_bytes)
+
+            # Case 1: Malformed items_state_json
+            with open(os.path.join(tmp, "session.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "has_document": True,
+                        "original_pdf_hash": pdf_hash,
+                        "items_state_json": "{not valid json",
+                    },
+                    f,
+                )
+            ed = app_main.PDFEditor(skip_first_run=True)
+            self.assertFalse(updater.restore_editor_session(ed, tmp))
+
+            # Case 2: editor.restore_state returns False
+            with open(os.path.join(tmp, "session.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "has_document": True,
+                        "original_pdf_hash": pdf_hash,
+                        "items_state_json": '{"items": []}',
+                    },
+                    f,
+                )
+            with mock.patch.object(ed, "restore_state", return_value=False):
+                self.assertFalse(updater.restore_editor_session(ed, tmp))
+            ed.close()
+
+    def test_upd06_missing_sha256_rejected_in_download_and_disables_dialog_button(self):
+        """UPD-06: Missing SHA-256 checksum is refused by download_file_with_progress and disables UpdateCheckDialog Update button."""
+        fake_exe = _make_minimal_pe(b"NO_HASH_EXE")
+        with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
+            {
+                "/app.exe": (200, {}, fake_exe),
+                "/latest_no_digest": (
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "tag_name": "V2.7.0",
+                            "html_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/tag/V2.7.0",
+                            "assets": [
+                                {
+                                    "name": "Minimal_PDF_Editor.exe",
+                                    "browser_download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.7.0/Minimal_PDF_Editor.exe",
+                                    "size": len(fake_exe),
+                                }
+                            ],
+                        }
+                    ).encode("utf-8"),
+                ),
+            }
+        ) as srv:
+            dest = os.path.join(tmp, "dl.exe")
+            with self.assertRaisesRegex(updater.UpdateStepError, "SHA-256 checksum is missing"):
+                updater.download_file_with_progress(
+                    f"{srv.base_url}/app.exe",
+                    dest,
+                    expected_sha256=None,
+                    allow_insecure_local=True,
+                )
+            self.assertFalse(os.path.exists(dest))
+
+            dlg = updater.UpdateCheckDialog(
+                None,
+                current_version="V2.6.0",
+                build_number=71,
+                platform_system="Windows",
+                is_frozen=True,
+                api_url=f"{srv.base_url}/latest_no_digest",
+                allow_insecure_local=True,
+            )
+            self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
+            self.assertFalse(dlg.btn_update.isHidden())
+            self.assertFalse(dlg.btn_update.isEnabled())
+            self.assertIn("SHA-256", dlg.lbl_hint.text())
+            dlg.close()
+
+    def test_upd07_manifest_validation_ignores_allow_insecure_local_when_frozen_and_rejects_bad_manifests(self):
+        """UPD-07: Frozen mode ignores allow_insecure_local; non-dict and unsafe-path manifests are rejected."""
+        with self.assertRaises(ValueError):
+            updater.validate_updater_manifest(["not", "a", "dict"])
+        with self.assertRaises(ValueError):
+            updater.validate_updater_manifest({"target_exe": "C:\\app.txt", "download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Minimal_PDF_Editor.exe"})
+
+        with mock.patch.object(sys, "frozen", True, create=True):
+            # In frozen mode, allow_insecure_local=True MUST be ignored so http://127.0.0.1 is rejected!
+            with self.assertRaises(ValueError):
+                updater.validate_updater_manifest(
+                    {
+                        "target_exe": r"C:\Apps\Minimal_PDF_Editor.exe",
+                        "download_url": "http://127.0.0.1:8080/Minimal_PDF_Editor.exe",
+                        "allow_insecure_local": True,
+                    }
+                )
+            # In frozen mode, updater_dir outside MinimalPDFEditor_Updater must be rejected!
+            with self.assertRaises(ValueError):
+                updater.validate_updater_manifest(
+                    {
+                        "target_exe": r"C:\Apps\Minimal_PDF_Editor.exe",
+                        "download_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/download/V2.6.0/Minimal_PDF_Editor.exe",
+                        "updater_dir": r"C:\Users\victim\Documents",
+                    }
+                )
+
+    def test_upd08_session_pdf_hash_traversal_corrupt_blob_and_missing_history_blob(self):
+        """UPD-08: Path traversal and SHA-256 mismatch in pdf_hash are rejected; missing history blobs never insert pdf_bytes=None."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # Place a valid PDF OUTSIDE pdfs/ to prove traversal cannot read it
+            outside_pdf = os.path.join(tmp, "secret.pdf")
+            with open(outside_pdf, "wb") as f:
+                f.write(_create_sample_pdf_bytes())
+
+            sess_dir = os.path.join(tmp, "sess")
+            pdfs_dir = os.path.join(sess_dir, "pdfs")
+            os.makedirs(pdfs_dir)
+
+            # 1. Path traversal in original_pdf_hash
+            with open(os.path.join(sess_dir, "session.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "has_document": True,
+                        "original_pdf_hash": "../../secret",
+                        "items_state_json": '{"items": []}',
+                    },
+                    f,
+                )
+            ed = app_main.PDFEditor(skip_first_run=True)
+            self.assertFalse(updater.restore_editor_session(ed, sess_dir))
+
+            # 2. Corrupted PDF blob (digest mismatch)
+            good_pdf = _create_sample_pdf_bytes()
+            good_hash = hashlib.sha256(good_pdf).hexdigest()
+            with open(os.path.join(pdfs_dir, f"{good_hash}.pdf"), "wb") as f:
+                f.write(b"CORRUPTED_BYTES")
+            with open(os.path.join(sess_dir, "session.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "has_document": True,
+                        "original_pdf_hash": good_hash,
+                        "items_state_json": '{"items": []}',
+                    },
+                    f,
+                )
+            self.assertFalse(updater.restore_editor_session(ed, sess_dir))
+
+            # 3. Missing history blob is dropped instead of leaving pdf_bytes=None
+            with open(os.path.join(pdfs_dir, f"{good_hash}.pdf"), "wb") as f:
+                f.write(good_pdf)
+            missing_hash = "f" * 64
+            with open(os.path.join(sess_dir, "session.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "has_document": True,
+                        "original_pdf_hash": good_hash,
+                        "items_state_json": '{"items": []}',
+                        "undo_stack": [
+                            {"items_json": '{"items": []}', "pdf_hash": good_hash},
+                            {"items_json": '{"items": []}', "pdf_hash": missing_hash},
+                        ],
+                    },
+                    f,
+                )
+            self.assertTrue(updater.restore_editor_session(ed, sess_dir))
+            self.assertEqual(len(ed.undo_stack), 1)
+            self.assertIsNotNone(ed.undo_stack[0]["pdf_bytes"])
+            ed.close()
+
+    def test_upd09_pid_reuse_detected_via_creation_time(self):
+        """UPD-09: Recycled PID with different creation timestamp is treated as exited rather than stalling."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            real_ct = updater.get_process_creation_time(proc.pid)
+            if sys.platform == "win32" and real_ct is not None:
+                stale_identity = [{"pid": proc.pid, "create_time": real_ct - 1000, "image_path": None}]
+                ok = updater.wait_for_pids_to_exit(stale_identity, timeout_seconds=1.0, poll_interval=0.05)
+                self.assertTrue(ok)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    def test_upd10_cleanup_stale_update_sessions(self):
+        """UPD-10: cleanup_stale_update_sessions removes old session_* dirs and preserves fresh/unrelated ones."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp, "XDG_DATA_HOME": tmp}):
+                sess_base = updater.get_update_sessions_base_dir()
+                old_sess = os.path.join(sess_base, "session_old_1")
+                new_sess = os.path.join(sess_base, "session_new_2")
+                other_dir = os.path.join(sess_base, "keep_me")
+                os.makedirs(old_sess)
+                os.makedirs(new_sess)
+                os.makedirs(other_dir)
+                old_time = time.time() - 90000
+                os.utime(old_sess, (old_time, old_time))
+
+                updater.cleanup_stale_update_sessions(max_age_seconds=3600.0)
+                self.assertFalse(os.path.exists(old_sess))
+                self.assertTrue(os.path.exists(new_sess))
+                self.assertTrue(os.path.exists(other_dir))
+
+    def test_upd12_step4_ack_polling_retries_on_transient_oserror(self):
+        """UPD-12: Transient PermissionError reading ack_file retries until readable instead of breaking."""
+        new_exe_bytes = _make_minimal_pe(b"ACK_RETRY_TEST" * 200)
+        new_sha = hashlib.sha256(new_exe_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
+            {"/Minimal_PDF_Editor.exe": (200, {}, new_exe_bytes)}
+        ) as srv:
+            target_exe = os.path.join(tmp, "Minimal_PDF_Editor.exe")
+            with open(target_exe, "wb") as f:
+                f.write(_make_minimal_pe(b"OLD"))
+            ack_file = os.path.join(tmp, "ack.flag")
+            manifest = {
+                "target_exe": target_exe,
+                "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
+                "asset_name": "Minimal_PDF_Editor.exe",
+                "expected_sha256": new_sha,
+                "current_version": "V2.5.0",
+                "new_version": "V2.6.0",
+                "pids_to_wait": [],
+                "session_dir": tmp,
+                "ack_file": ack_file,
+                "allow_insecure_local": True,
+                "visual_pause_seconds": 0.0,
+                "restart_ack_timeout_seconds": 5.0,
+            }
+
+            def fake_launch(exe, session_dir=None, ack_file=None, cleanup_dir=None):
+                with open(ack_file, "w", encoding="utf-8") as af:
+                    af.write("restored")
+                p = mock.MagicMock()
+                p.poll.return_value = None
+                return p
+
+            real_open = open
+            ack_reads = {"n": 0}
+
+            def flaky_open(file, mode="r", *args, **kwargs):
+                if file == ack_file and "r" in mode:
+                    ack_reads["n"] += 1
+                    if ack_reads["n"] == 1:
+                        raise PermissionError("Transient AV lock on ack_file")
+                return real_open(file, mode, *args, **kwargs)
+
+            with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch), mock.patch(
+                "builtins.open", side_effect=flaky_open
+            ):
+                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win.show()
+                self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
+                self.assertGreaterEqual(ack_reads["n"], 2)
+                self.assertIn("previous content and editing state", win.step_rows[3].lbl_detail.text())
+                win.close()
+
+    def test_upd13_streaming_download_enforces_size_cap_before_exhausting_disk(self):
+        """UPD-13: Streaming response larger than expected_size/max_bytes aborts immediately."""
+        oversized = _make_minimal_pe(b"Z" * 150_000)
+
+        class _NoLenOversizedHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(oversized)
+            def log_message(self, *a):
+                pass
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), _NoLenOversizedHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = os.path.join(tmp, "capped.exe")
+                with self.assertRaisesRegex(updater.UpdateStepError, "exceeded allowed size limit"):
+                    updater.download_file_with_progress(
+                        f"http://127.0.0.1:{port}/big.exe",
+                        dest,
+                        expected_size=65536,
+                        expected_sha256="a" * 64,
+                        allow_insecure_local=True,
+                    )
+                self.assertFalse(os.path.exists(dest))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_upd14_capture_session_memoizes_identical_pdf_bytes_hashing(self):
+        """UPD-14: Identical original_pdf_bytes across undo_stack entries is hashed only once."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = os.path.join(tmp, "memo.pdf")
+            with open(pdf_path, "wb") as f:
+                f.write(_create_sample_pdf_bytes())
+            ed = app_main.PDFEditor(skip_first_run=True)
+            ed.open_pdf_file(pdf_path)
+            for _ in range(10):
+                ed.save_to_history()
+
+            real_sha256 = hashlib.sha256
+            hash_calls = {"n": 0}
+
+            def counting_sha256(*args, **kwargs):
+                hash_calls["n"] += 1
+                return real_sha256(*args, **kwargs)
+
+            with mock.patch.object(updater.hashlib, "sha256", side_effect=counting_sha256):
+                updater.capture_editor_session(ed, os.path.join(tmp, "sess"))
+            self.assertEqual(hash_calls["n"], 1)
+            ed.close()
+
+    def test_upd17_dialog_does_not_claim_up_to_date_on_unparseable_tag(self):
+        """UPD-17: UpdateCheckDialog shows Version Comparison Unavailable (not Up to Date) on non-SemVer tag."""
+        payload = json.dumps(
+            {
+                "tag_name": "Windows-Release",
+                "html_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/tag/Windows-Release",
+                "assets": [],
+            }
+        ).encode("utf-8")
+        with _LocalTestServer({"/unparseable": (200, {}, payload)}) as srv:
+            dlg = updater.UpdateCheckDialog(
+                None,
+                current_version="V2.6.0",
+                build_number=71,
+                platform_system="Windows",
+                is_frozen=True,
+                api_url=f"{srv.base_url}/unparseable",
+                allow_insecure_local=True,
+            )
+            self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
+            self.assertNotIn("Up to Date", dlg.lbl_status_title.text())
+            self.assertIn("Unavailable", dlg.lbl_status_title.text())
+            dlg.close()
+
+    def test_upd18_full_pe_header_validation_rejects_mz_text_dll_and_wrong_arch(self):
+        """UPD-18: validate_windows_pe_executable rejects bare MZ text, DLLs, and unsupported machine types."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = [
+                ("bare_mz.exe", b"MZ_NOT_A_REAL_PE_BINARY" * 10),
+                ("truncated.exe", b"MZ" + b"\x00" * 30),
+                ("is_dll.exe", _make_minimal_pe(b"DLL", machine=0x8664, characteristics=0x2002)),
+                ("arm64.exe", _make_minimal_pe(b"ARM", machine=0xAA64, characteristics=0x0022)),
+            ]
+            for name, content in cases:
+                p = os.path.join(tmp, name)
+                with open(p, "wb") as f:
+                    f.write(content)
+                ok, _ = updater.validate_windows_pe_executable(p)
+                self.assertFalse(ok, f"Expected {name} to fail full PE validation")
+
+            valid_p = os.path.join(tmp, "valid_x64.exe")
+            with open(valid_p, "wb") as f:
+                f.write(_make_minimal_pe(b"VALID"))
+            ok, reason = updater.validate_windows_pe_executable(valid_p)
+            self.assertTrue(ok, f"Valid PE rejected: {reason}")
 
 
 if __name__ == "__main__":

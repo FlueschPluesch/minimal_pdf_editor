@@ -45,66 +45,434 @@ def _ensure_bundled_windows_dlls():
 
 _ensure_bundled_windows_dlls()
 
-import fitz  # PyMuPDF
+from collections import OrderedDict
+from datetime import datetime
+import json
+import base64
+import shutil
+import math
+import tempfile
+import pymupdf as fitz  # PyMuPDF
 import logging
-import traceback
+from logging.handlers import RotatingFileHandler
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QGraphicsView, QGraphicsScene, 
                              QGraphicsPixmapItem, QGraphicsTextItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsLineItem,
                              QVBoxLayout, QHBoxLayout,
                              QWidget, QPushButton, QFileDialog, QToolBar,
                              QInputDialog, QMessageBox, QStyle, QProxyStyle, QStyleFactory, QColorDialog, QDoubleSpinBox, QLabel, QComboBox,
-                             QMenu, QSizePolicy, QPlainTextEdit, QDialog, QLineEdit)
-
-def get_safe_log_path(filename="log.txt"):
-    try:
-        if sys.platform == "win32":
-            base = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
-        elif sys.platform == "darwin":
-            base = os.path.expanduser("~/Library/Logs")
-        else:
-            base = os.path.expanduser("~/.local/share")
-        
-        path = os.path.join(base, "MinimalPDFEditor")
-        os.makedirs(path, exist_ok=True)
-        return os.path.join(path, filename)
-    except:
-        return filename
-
-IS_UPDATER_MODE = len(sys.argv) >= 3 and sys.argv[1] == "--updater"
-LOG_PATH = get_safe_log_path("updater_log.txt" if IS_UPDATER_MODE else "log.txt")
-
-# Configure comprehensive error logging (overwriting on each start)
-logging.basicConfig(
-    filename=LOG_PATH,
-    filemode='w',
-    level=logging.DEBUG,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-def global_exception_handler(exc_type, exc_value, exc_traceback):
-    logger.error("Uncaught exception", exc_info=(exc_type, exc_value, exc_traceback))
-    sys.__excepthook__(exc_type, exc_value, exc_traceback)
-
-sys.excepthook = global_exception_handler
-logger.info("Application started")
-from PyQt6.QtGui import QImage, QPixmap, QFont, QTransform, QWheelEvent, QPen, QColor, QPainter, QCursor, QIcon, QPolygonF, QFontMetricsF, QPainterPath, QShortcut, QKeySequence, QPalette
+                             QMenu, QSizePolicy, QPlainTextEdit, QDialog, QLineEdit, QAbstractSpinBox)
+from PyQt6.QtGui import QImage, QPixmap, QFont, QTransform, QWheelEvent, QPen, QColor, QPainter, QCursor, QIcon, QPolygonF, QFontMetricsF, QPainterPath, QShortcut, QKeySequence, QPalette, QPageLayout
 from PyQt6.QtCore import Qt, QSettings, QRectF, QByteArray, QBuffer, QIODevice, QPointF, QStandardPaths, QSize, QTimer
-import os
-import json
-import base64
-import shutil
 from updater import (
     DEFAULT_APP_VERSION,
     UpdateCheckDialog,
     cleanup_stale_updater_dirs,
+    is_safe_update_ack_path,
+    is_safe_update_session_dir,
+    is_safe_updater_run_dir,
     prepare_and_launch_updater,
     restore_editor_session,
     run_updater_mode,
 )
 
+
+def get_safe_log_path(filename="log.txt"):
+    candidates = []
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        candidates.append(os.path.join(local_app, "MinimalPDFEditor"))
+    elif sys.platform == "darwin":
+        candidates.append(os.path.join(os.path.expanduser("~/Library/Logs"), "MinimalPDFEditor"))
+    else:
+        candidates.append(os.path.join(os.path.expanduser("~/.local/share"), "MinimalPDFEditor"))
+    candidates.append(os.path.join(tempfile.gettempdir(), "MinimalPDFEditor"))
+
+    for directory in candidates:
+        if not directory:
+            continue
+        try:
+            os.makedirs(directory, exist_ok=True)
+            return os.path.join(directory, filename)
+        except OSError:
+            continue
+    return os.path.join(tempfile.gettempdir(), filename)
+
+
+IS_UPDATER_MODE = len(sys.argv) >= 3 and sys.argv[1] == "--updater"
+LOG_PATH = get_safe_log_path("updater_log.txt" if IS_UPDATER_MODE else "log.txt")
+logger = logging.getLogger(__name__)
+
+
+def global_exception_handler(exc_type, exc_value, exc_traceback):
+    logger.error("Uncaught exception", exc_info=(exc_type, exc_value, exc_traceback))
+    sys.__excepthook__(exc_type, exc_value, exc_traceback)
+
+
+def configure_logging(log_path=None):
+    """Configure UTF-8 rotating file logging safely (invoked from __main__, not on module import)."""
+    global LOG_PATH
+    target = log_path or get_safe_log_path("updater_log.txt" if IS_UPDATER_MODE else "log.txt")
+    LOG_PATH = target
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.DEBUG)
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+
+    for existing in list(root_logger.handlers):
+        try:
+            existing.close()
+        except Exception:
+            pass
+        root_logger.removeHandler(existing)
+
+    try:
+        parent_dir = os.path.dirname(target)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        handler = RotatingFileHandler(
+            target,
+            mode="a",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+        handler.setFormatter(formatter)
+        root_logger.addHandler(handler)
+    except OSError:
+        root_logger.addHandler(logging.NullHandler())
+
+    sys.excepthook = global_exception_handler
+    logger.info("Application started")
+    return target
+
+
 DPI = 150
 PDF_ZOOM = DPI / 72.0  # Base rendering zoom from PDF to Scene
+MIN_VIEW_ZOOM = 0.1
+MAX_VIEW_ZOOM = 10.0
+MAX_SEARCH_MATCHES = 2000
+
+_FONT_OBJ_CACHE = {}
+
+
+def _get_system_font_dirs():
+    if sys.platform == "win32":
+        win_dir = os.environ.get("WINDIR") or r"C:\Windows"
+        dirs = [os.path.join(win_dir, "Fonts")]
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            dirs.append(os.path.join(local_app, "Microsoft", "Windows", "Fonts"))
+        return [d for d in dirs if os.path.isdir(d)]
+    if sys.platform == "darwin":
+        dirs = [
+            "/System/Library/Fonts",
+            "/System/Library/Fonts/Supplemental",
+            "/Library/Fonts",
+            os.path.expanduser("~/Library/Fonts"),
+        ]
+        return [d for d in dirs if os.path.isdir(d)]
+    dirs = [
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        os.path.expanduser("~/.local/share/fonts"),
+        os.path.expanduser("~/.fonts"),
+    ]
+    return [d for d in dirs if os.path.isdir(d)]
+
+
+def _find_font_file(candidates):
+    font_dirs = _get_system_font_dirs()
+    for name in candidates:
+        for base_dir in font_dirs:
+            direct = os.path.join(base_dir, name)
+            if os.path.isfile(direct):
+                return direct
+    if sys.platform != "win32":
+        wanted = {c.lower() for c in candidates}
+        for base_dir in font_dirs:
+            for root, _sub, files in os.walk(base_dir):
+                for fn in files:
+                    if fn.lower() in wanted:
+                        return os.path.join(root, fn)
+    return None
+
+
+def _load_cached_fitz_font(key, *, fontfile=None, builtin_name=None):
+    if key in _FONT_OBJ_CACHE:
+        return _FONT_OBJ_CACHE[key]
+    font_obj = None
+    try:
+        if fontfile and os.path.isfile(fontfile):
+            font_obj = fitz.Font(fontfile=fontfile)
+        elif builtin_name:
+            font_obj = fitz.Font(builtin_name)
+    except Exception as e:
+        logger.debug(f"Could not load font {key}: {e}")
+        font_obj = None
+    _FONT_OBJ_CACHE[key] = font_obj
+    return font_obj
+
+
+def _resolve_unicode_font_chain(font_family, bold=False, italic=False):
+    """Return an ordered list of fitz.Font objects (primary TTF + symbol/CJK/base fallbacks)."""
+    cache_key = ("chain", (font_family or "").lower(), bool(bold), bool(italic))
+    if cache_key in _FONT_OBJ_CACHE:
+        return _FONT_OBJ_CACHE[cache_key]
+
+    fam = (font_family or "Courier New").strip().lower()
+    style_idx = (1 if bold else 0) + (2 if italic else 0)  # 0=reg, 1=bold, 2=italic, 3=bolditalic
+
+    win_map = {
+        "courier new": ("cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"),
+        "consolas": ("consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"),
+        "arial": ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
+        "helvetica": ("arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
+        "segoe ui": ("segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"),
+        "times new roman": ("times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
+        "georgia": ("georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"),
+        "verdana": ("verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"),
+    }
+    linux_mono = ("LiberationMono-Regular.ttf", "LiberationMono-Bold.ttf", "LiberationMono-Italic.ttf", "LiberationMono-BoldItalic.ttf")
+    linux_dejavu_mono = ("DejaVuSansMono.ttf", "DejaVuSansMono-Bold.ttf", "DejaVuSansMono-Oblique.ttf", "DejaVuSansMono-BoldOblique.ttf")
+    linux_sans = ("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf", "LiberationSans-Italic.ttf", "LiberationSans-BoldItalic.ttf")
+    linux_dejavu_sans = ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf")
+    linux_serif = ("LiberationSerif-Regular.ttf", "LiberationSerif-Bold.ttf", "LiberationSerif-Italic.ttf", "LiberationSerif-BoldItalic.ttf")
+    linux_dejavu_serif = ("DejaVuSerif.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSerif-Italic.ttf", "DejaVuSerif-BoldItalic.ttf")
+
+    candidates = []
+    if fam in win_map:
+        candidates.append(win_map[fam][style_idx])
+        candidates.append(win_map[fam][0])
+    if any(m in fam for m in ("courier", "consolas", "monaco", "mono", "code")):
+        candidates.extend([
+            win_map["courier new"][style_idx], win_map["consolas"][style_idx],
+            linux_mono[style_idx], linux_dejavu_mono[style_idx],
+            "Courier New.ttf", "Menlo.ttc", "Monaco.ttf",
+        ])
+        base_builtin = ("cour", "cobo", "coit", "cobi")[style_idx]
+    elif any(s in fam for s in ("times", "georgia", "serif")):
+        candidates.extend([
+            win_map["times new roman"][style_idx], win_map["georgia"][style_idx],
+            linux_serif[style_idx], linux_dejavu_serif[style_idx],
+            "Times New Roman.ttf", "Georgia.ttf",
+        ])
+        base_builtin = ("tiro", "tibo", "tiit", "tibi")[style_idx]
+    else:
+        candidates.extend([
+            win_map["arial"][style_idx], win_map["segoe ui"][style_idx],
+            linux_sans[style_idx], linux_dejavu_sans[style_idx],
+            "Arial.ttf", "Helvetica.ttc",
+        ])
+        base_builtin = ("helv", "hebo", "heit", "hebi")[style_idx]
+
+    chain = []
+    seen_paths = set()
+
+    primary_path = _find_font_file(candidates)
+    if primary_path:
+        f_primary = _load_cached_fitz_font(("file", primary_path), fontfile=primary_path)
+        if f_primary is not None:
+            chain.append(f_primary)
+            seen_paths.add(primary_path)
+
+    # Broad Unicode fallbacks (Latin-Extended, Cyrillic, Greek, Symbols, Dingbats, CJK)
+    fallback_sets = [
+        ["arial.ttf", "segoeui.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf", "NotoSans-Regular.ttf"],
+        ["seguisym.ttf", "DejaVuSans.ttf", "NotoSansSymbols2-Regular.ttf", "Apple Symbols.ttf"],
+        ["arialuni.ttf"],
+    ]
+    for fb_list in fallback_sets:
+        fb_path = _find_font_file(fb_list)
+        if fb_path and fb_path not in seen_paths:
+            f_fb = _load_cached_fitz_font(("file", fb_path), fontfile=fb_path)
+            if f_fb is not None:
+                chain.append(f_fb)
+                seen_paths.add(fb_path)
+
+    f_cjk = _load_cached_fitz_font(("builtin", "cjk"), builtin_name="cjk")
+    if f_cjk is not None:
+        chain.append(f_cjk)
+
+    f_base = _load_cached_fitz_font(("builtin", base_builtin), builtin_name=base_builtin)
+    if f_base is not None:
+        chain.append(f_base)
+
+    _FONT_OBJ_CACHE[cache_key] = chain
+    return chain
+
+
+def _pick_font_for_char(ch, font_chain):
+    cp = ord(ch)
+    for font_obj in font_chain:
+        try:
+            if font_obj.has_glyph(cp):
+                return font_obj
+        except Exception:
+            continue
+    return font_chain[0]
+
+
+def _measure_unicode_text_length(text, font_chain, fontsize):
+    if not text or not font_chain:
+        return 0.0
+    total = 0.0
+    run_font = None
+    run_chars = []
+    for ch in text:
+        f = _pick_font_for_char(ch, font_chain)
+        if f is run_font:
+            run_chars.append(ch)
+        else:
+            if run_chars and run_font is not None:
+                total += run_font.text_length("".join(run_chars), fontsize=fontsize)
+            run_font = f
+            run_chars = [ch]
+    if run_chars and run_font is not None:
+        total += run_font.text_length("".join(run_chars), fontsize=fontsize)
+    return total
+
+
+def _ensure_page_font(page, font_obj, page_font_cache):
+    """Register a fitz.Font once on a page and return its PDF fontname for page.insert_text."""
+    key = (page.number, id(font_obj))
+    if key in page_font_cache:
+        return page_font_cache[key]
+    buf = getattr(font_obj, "buffer", None)
+    if buf:
+        reg_name = f"MPEF{len(page_font_cache)}"
+        page.insert_font(fontname=reg_name, fontbuffer=buf)
+    else:
+        reg_name = getattr(font_obj, "name", None) or "helv"
+    page_font_cache[key] = reg_name
+    return reg_name
+
+
+def _write_unicode_line(
+    page, x, y, line_text, font_chain, fontsize, color, *, morph=None, char_advances=None, page_font_cache=None
+):
+    """Write a line of arbitrary Unicode text to a PDF page using embedded TrueType/fallback fonts.
+
+    Uses page.insert_font() + page.insert_text() so CropBox origins and morph transforms are respected natively.
+    """
+    if not line_text or not font_chain:
+        return
+    if page_font_cache is None:
+        page_font_cache = {}
+    if char_advances is not None:
+        cur_x = x
+        for ch, adv in zip(line_text, char_advances):
+            f = _pick_font_for_char(ch, font_chain)
+            fname = _ensure_page_font(page, f, page_font_cache)
+            try:
+                page.insert_text(
+                    fitz.Point(cur_x, y),
+                    ch,
+                    fontsize=fontsize,
+                    color=color,
+                    fontname=fname,
+                    morph=morph,
+                )
+            except Exception:
+                pass
+            cur_x += adv
+    else:
+        cur_x = x
+        run_font = None
+        run_chars = []
+        for ch in line_text:
+            f = _pick_font_for_char(ch, font_chain)
+            if f is run_font:
+                run_chars.append(ch)
+            else:
+                if run_chars and run_font is not None:
+                    seg = "".join(run_chars)
+                    fname = _ensure_page_font(page, run_font, page_font_cache)
+                    try:
+                        page.insert_text(
+                            fitz.Point(cur_x, y),
+                            seg,
+                            fontsize=fontsize,
+                            color=color,
+                            fontname=fname,
+                            morph=morph,
+                        )
+                    except Exception:
+                        pass
+                    cur_x += run_font.text_length(seg, fontsize=fontsize)
+                run_font = f
+                run_chars = [ch]
+        if run_chars and run_font is not None:
+            seg = "".join(run_chars)
+            fname = _ensure_page_font(page, run_font, page_font_cache)
+            try:
+                page.insert_text(
+                    fitz.Point(cur_x, y),
+                    seg,
+                    fontsize=fontsize,
+                    color=color,
+                    fontname=fname,
+                    morph=morph,
+                )
+            except Exception:
+                pass
+
+
+def _normalize_page_for_export(page):
+    """Bake any /Rotate (90/180/270) into page contents while preserving non-zero CropBox bounds."""
+    orig_rot = page.rotation % 360
+    if orig_rot == 0:
+        return
+    orig_mb = fitz.Rect(page.mediabox)
+    orig_cb = fitz.Rect(page.cropbox)
+    has_custom_cb = (
+        abs(orig_cb.x0 - orig_mb.x0) > 1e-3
+        or abs(orig_cb.y0 - orig_mb.y0) > 1e-3
+        or abs(orig_cb.x1 - orig_mb.x1) > 1e-3
+        or abs(orig_cb.y1 - orig_mb.y1) > 1e-3
+    )
+    page.remove_rotation()
+    if has_custom_cb:
+        # Map original unrotated cropbox into the newly derotated MediaBox coordinate frame
+        if orig_rot == 90:
+            new_cb = fitz.Rect(
+                orig_mb.y1 - orig_cb.y1,
+                orig_cb.x0 - orig_mb.x0,
+                orig_mb.y1 - orig_cb.y0,
+                orig_cb.x1 - orig_mb.x0,
+            )
+        elif orig_rot == 180:
+            new_cb = fitz.Rect(
+                orig_mb.x1 - orig_cb.x1,
+                orig_mb.y1 - orig_cb.y1,
+                orig_mb.x1 - orig_cb.x0,
+                orig_mb.y1 - orig_cb.y0,
+            )
+        elif orig_rot == 270:
+            new_cb = fitz.Rect(
+                orig_cb.y0 - orig_mb.y0,
+                orig_mb.x1 - orig_cb.x1,
+                orig_cb.y1 - orig_mb.y0,
+                orig_mb.x1 - orig_cb.x0,
+            )
+        else:
+            new_cb = orig_cb
+        new_cb = new_cb & page.mediabox
+        if not new_cb.is_empty and new_cb.width > 0 and new_cb.height > 0:
+            page.set_cropbox(new_cb)
+
+
+def _escape_desktop_exec_arg(arg: str) -> str:
+    """Quote and escape an executable/script argument per the Freedesktop Desktop Entry Spec."""
+    clean = str(arg).replace("\r", "").replace("\n", "")
+    # Inside double quotes, escape backslash, double-quote, backtick, dollar, and percent
+    escaped = (
+        clean.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+        .replace("%", "%%")
+    )
+    return f'"{escaped}"'
 
 def resource_path(relative_path):
     """ Get absolute path to resource, works for dev and for PyInstaller """
@@ -142,10 +510,18 @@ class MovableTextItem(QGraphicsTextItem):
         self.document().setDocumentMargin(0)
         self.setDefaultTextColor(Qt.GlobalColor.black)
         self.type_str = "text"
+        self._pre_interaction_state = None
+        self._orig_pos_snap = None
+        self._orig_scale_snap = None
 
     def get_handle_size(self):
         scale = self.scale() if self.scale() > 0 else 1.0
-        return 3.0 / scale
+        base_px = 4.0
+        if self.scene() and self.scene().views():
+            zoom = getattr(self.scene().views()[0].parent_editor, 'view_zoom', 1.0)
+            if zoom > 0:
+                base_px = max(3.0, min(12.0, 6.0 / zoom))
+        return base_px / scale
 
     def shape(self):
         path = QPainterPath()
@@ -156,7 +532,8 @@ class MovableTextItem(QGraphicsTextItem):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
-        if editor and editor.current_tool is not None:
+        if (editor and editor.current_tool is not None) or not self.isSelected():
+            self.unsetCursor()
             super().hoverMoveEvent(event)
             return
 
@@ -168,85 +545,138 @@ class MovableTextItem(QGraphicsTextItem):
             self.setCursor(Qt.CursorShape.ArrowCursor)
         super().hoverMoveEvent(event)
 
+    def hoverLeaveEvent(self, event):
+        self.unsetCursor()
+        super().hoverLeaveEvent(event)
+
     def mousePressEvent(self, event):
+        editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
             if hasattr(editor, 'floating_menu'):
                 editor.floating_menu.hide()
 
         if event.button() == Qt.MouseButton.RightButton:
+            if editor and hasattr(editor, 'save_to_history'):
+                editor.save_to_history()
             if self.scene():
                 self.scene().removeItem(self)
+            if editor and hasattr(editor, 'refresh_search_if_active'):
+                editor.refresh_search_if_active()
             event.accept()
             return
 
-        if self.scene() and self.scene().views():
-            editor = self.scene().views()[0].parent_editor
-            if hasattr(editor, 'floating_menu'):
-                editor.floating_menu.hide()
-            if hasattr(editor, 'save_to_history'):
-                editor.save_to_history()
-            if hasattr(editor, 'bring_to_front'):
-                editor.bring_to_front(self)
-            
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        was_selected = self.isSelected()
+        if editor and hasattr(editor, '_capture_history_snapshot'):
+            self._pre_interaction_state = editor._capture_history_snapshot()
+        else:
+            self._pre_interaction_state = None
+        self._orig_pos_snap = QPointF(self.pos())
+        self._orig_scale_snap = self.scale()
+
+        if editor and hasattr(editor, 'bring_to_front'):
+            editor.bring_to_front(self)
+
         super().mousePressEvent(event)
-        
+
         rect = self.boundingRect()
         h_size = self.get_handle_size()
-        if event.pos().x() >= rect.right() - h_size and event.pos().y() >= rect.bottom() - h_size:
+        if was_selected and event.pos().x() >= rect.right() - h_size and event.pos().y() >= rect.bottom() - h_size:
             self.setSelected(True)
             self.resizing = True
             self.orig_scale = self.scale()
             self.orig_scene_pos = event.scenePos()
+            self.orig_top_left_scene = self.mapToScene(QPointF(0, 0))
             event.accept()
         else:
             self.resizing = False
 
     def mouseMoveEvent(self, event):
         if self.resizing:
-            diff = event.scenePos() - self.orig_scene_pos
             rect = self.boundingRect()
+            if rect.width() <= 0:
+                event.accept()
+                return
+            diff = event.scenePos() - self.orig_scene_pos
+            local_diff = QTransform().rotate(-self.rotation()).map(diff)
             orig_scene_width = rect.width() * self.orig_scale
-            new_scene_width = orig_scene_width + diff.x()
+            new_scene_width = orig_scene_width + local_diff.x()
             if new_scene_width > 10:
                 new_scale = new_scene_width / rect.width()
                 self.setScale(new_scale)
+                if hasattr(self, 'orig_top_left_scene'):
+                    delta_tl = self.orig_top_left_scene - self.mapToScene(QPointF(0, 0))
+                    self.setPos(self.pos() + delta_tl)
             event.accept()
         else:
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        editor = None
+        if self.scene() and self.scene().views():
+            editor = self.scene().views()[0].parent_editor
+
         if self.resizing:
             self.resizing = False
-            if self.scene() and self.scene().views():
-                editor = self.scene().views()[0].parent_editor
-                if hasattr(editor, 'last_scales'):
-                    editor.last_scales[self.type_str] = self.scale()
+            if editor and hasattr(editor, 'last_scales'):
+                editor.last_scales[self.type_str] = self.scale()
             event.accept()
         else:
             super().mouseReleaseEvent(event)
-            
-        if self.scene() and self.scene().views():
-            editor = self.scene().views()[0].parent_editor
-            if hasattr(editor, 'show_floating_menu') and self.isSelected():
-                editor.show_floating_menu()
+
+        changed = (
+            self._orig_pos_snap is not None and self.pos() != self._orig_pos_snap
+        ) or (
+            self._orig_scale_snap is not None and self.scale() != self._orig_scale_snap
+        )
+        if changed and self._pre_interaction_state is not None and editor and hasattr(editor, '_commit_history_snapshot'):
+            editor._commit_history_snapshot(self._pre_interaction_state)
+        self._pre_interaction_state = None
+        self._orig_pos_snap = None
+        self._orig_scale_snap = None
+
+        if changed and editor and hasattr(editor, 'refresh_search_if_active'):
+            editor.refresh_search_if_active()
+
+        if editor and hasattr(editor, 'show_floating_menu') and self.isSelected():
+            editor.show_floating_menu()
 
     def mouseDoubleClickEvent(self, event):
         rect = self.boundingRect()
         h_size = self.get_handle_size()
         # If clicking on the resize handle, ignore custom editing logic
-        if event.pos().x() >= rect.right() - h_size and event.pos().y() >= rect.bottom() - h_size:
+        if self.isSelected() and event.pos().x() >= rect.right() - h_size and event.pos().y() >= rect.bottom() - h_size:
             super().mouseDoubleClickEvent(event)
             return
 
         parent_widget = self.scene().views()[0] if self.scene() and self.scene().views() else None
+        editor = getattr(parent_widget, 'parent_editor', None) if parent_widget else None
         text, ok = QInputDialog.getMultiLineText(parent_widget, "Edit Text", "Edit text:", self.toPlainText())
-        if ok:
+        if ok and text != self.toPlainText():
+            if editor and hasattr(editor, 'save_to_history'):
+                editor.save_to_history()
+            if not text:
+                if self.scene():
+                    self.scene().removeItem(self)
+                if editor and hasattr(editor, 'floating_menu'):
+                    editor.floating_menu.hide()
+                if editor and hasattr(editor, 'refresh_search_if_active'):
+                    editor.refresh_search_if_active()
+                event.accept()
+                return
+            old_tl = self.mapToScene(QPointF(0, 0))
             self.setPlainText(text)
             self.setTransformOriginPoint(self.boundingRect().center())
+            self.setPos(self.pos() + (old_tl - self.mapToScene(QPointF(0, 0))))
+            if editor and hasattr(editor, 'refresh_search_if_active'):
+                editor.refresh_search_if_active()
             # Update floating menu position if needed
-            if parent_widget and hasattr(parent_widget.parent_editor, 'show_floating_menu') and self.isSelected():
-                parent_widget.parent_editor.show_floating_menu()
+            if editor and hasattr(editor, 'show_floating_menu') and self.isSelected():
+                editor.show_floating_menu()
         event.accept()
 
     def paint(self, painter, option, widget=None):
@@ -269,10 +699,11 @@ class MovableTextItem(QGraphicsTextItem):
             painter.drawRect(QRectF(rect.right() - h_size, rect.bottom() - h_size, h_size, h_size))
 
 class CommentBoxItem(QGraphicsTextItem):
-    def __init__(self, text, max_width):
+    def __init__(self, text, max_width, parent_highlight=None):
         super().__init__()
         self.max_width = max_width
-        self.setFlags(QGraphicsTextItem.GraphicsItemFlag.ItemIsSelectable)
+        self.parent_highlight = parent_highlight
+        self.setFlags(QGraphicsTextItem.GraphicsItemFlag(0))
         font = QFont("Arial", 12)
         self.setFont(font)
         self.setDefaultTextColor(QColor(255, 255, 255))
@@ -281,6 +712,16 @@ class CommentBoxItem(QGraphicsTextItem):
         
         self.original_text = text
         self.wrap_to_width(max_width)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.parent_highlight is not None:
+            sc = self.scene()
+            if sc is not None and self.parent_highlight.scene() == sc:
+                sc.clearSelection()
+                self.parent_highlight.setSelected(True)
+                event.accept()
+                return
+        super().mousePressEvent(event)
         
     def wrap_to_width(self, max_width):
         font = self.font()
@@ -292,6 +733,9 @@ class CommentBoxItem(QGraphicsTextItem):
         
         final_lines = []
         for paragraph in self.original_text.split('\n'):
+            if paragraph == "":
+                final_lines.append("")
+                continue
             words = paragraph.split(' ')
             current_line = ""
             for word in words:
@@ -301,9 +745,19 @@ class CommentBoxItem(QGraphicsTextItem):
                 else:
                     if current_line:
                         final_lines.append(current_line)
-                    current_line = word
-            if current_line:
-                final_lines.append(current_line)
+                        current_line = ""
+                    if metrics.horizontalAdvance(word) <= available_width:
+                        current_line = word
+                    else:
+                        chunk = ""
+                        for ch in word:
+                            if chunk and metrics.horizontalAdvance(chunk + ch) > available_width:
+                                final_lines.append(chunk)
+                                chunk = ch
+                            else:
+                                chunk += ch
+                        current_line = chunk
+            final_lines.append(current_line)
                 
         self.wrapped_text = "\n".join(final_lines)
         self.setPlainText(self.wrapped_text)
@@ -340,6 +794,9 @@ class HighlightItem(QGraphicsRectItem):
         self.comment_text = ""
         self.comment_box = None
         self.comment_line = None
+        self._pre_interaction_state = None
+        self._orig_pos_snap = None
+        self._orig_rect_snap = None
         self._apply_color(color)
 
     def _apply_color(self, color):
@@ -356,19 +813,24 @@ class HighlightItem(QGraphicsRectItem):
 
     def set_comment(self, text):
         self.comment_text = text
+        sc = self.scene()
+        if sc is None:
+            return
         if not text:
             if self.comment_box:
-                self.scene().removeItem(self.comment_box)
+                if self.comment_box.scene() == sc:
+                    sc.removeItem(self.comment_box)
                 self.comment_box = None
             if self.comment_line:
-                self.scene().removeItem(self.comment_line)
+                if self.comment_line.scene() == sc:
+                    sc.removeItem(self.comment_line)
                 self.comment_line = None
             return
 
         if not self.comment_box:
             # We will create it with dummy width and update it later
-            self.comment_box = CommentBoxItem(text, 100)
-            self.scene().addItem(self.comment_box)
+            self.comment_box = CommentBoxItem(text, 100, parent_highlight=self)
+            sc.addItem(self.comment_box)
         else:
             self.comment_box.original_text = text
         if not self.comment_line:
@@ -376,7 +838,7 @@ class HighlightItem(QGraphicsRectItem):
             border = QColor(self.highlight_color)
             border.setAlpha(160)
             self.comment_line.setPen(QPen(border, 2))
-            self.scene().addItem(self.comment_line)
+            sc.addItem(self.comment_line)
             
         self.update_comment_position()
 
@@ -385,10 +847,20 @@ class HighlightItem(QGraphicsRectItem):
         if not self.scene() or not self.scene().views(): return
         
         view = self.scene().views()[0]
+        # Calculate the absolute scene position of the highlight's bottom-right first
+        scene_bottom_right = self.mapToScene(self.rect().bottomRight())
         max_pdf_x = 800  # fallback
         editor = getattr(view, 'parent_editor', None)
         if editor and hasattr(editor, 'pdf_bg_items') and editor.pdf_bg_items:
-            max_pdf_x = editor.pdf_bg_items[0].sceneBoundingRect().right()
+            page_info = None
+            if hasattr(editor, '_get_page_for_y_nearest'):
+                page_info = editor._get_page_for_y_nearest(scene_bottom_right.y())
+            elif hasattr(editor, 'get_page_for_y'):
+                page_info = editor.get_page_for_y(scene_bottom_right.y())
+            if page_info is not None and 0 <= page_info['page_num'] < len(editor.pdf_bg_items):
+                max_pdf_x = editor.pdf_bg_items[page_info['page_num']].sceneBoundingRect().right()
+            else:
+                max_pdf_x = editor.pdf_bg_items[0].sceneBoundingRect().right()
             
         # User requirements: max width 22.5%, 1% right margin inside the PDF
         max_box_width = max_pdf_x * 0.225
@@ -399,9 +871,6 @@ class HighlightItem(QGraphicsRectItem):
         box_width = self.comment_box.boundingRect().width()
         # Target position: X = right edge - margin - box width, Y = bottom right Y of highlight
         target_x = max_pdf_x - margin_right - box_width
-        
-        # Calculate the absolute scene position of the highlight's bottom-right
-        scene_bottom_right = self.mapToScene(self.rect().bottomRight())
         target_y = scene_bottom_right.y()
         
         self.comment_box.setPos(target_x, target_y)
@@ -415,13 +884,18 @@ class HighlightItem(QGraphicsRectItem):
         return super().itemChange(change, value)
 
     def get_handle_size(self):
-        return 3.0
+        if self.scene() and self.scene().views():
+            zoom = getattr(self.scene().views()[0].parent_editor, 'view_zoom', 1.0)
+            if zoom > 0:
+                return max(3.0, min(12.0, 6.0 / zoom))
+        return 4.0
 
     def hoverMoveEvent(self, event):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
-        if editor and editor.current_tool is not None:
+        if (editor and editor.current_tool is not None) or not self.isSelected():
+            self.unsetCursor()
             super().hoverMoveEvent(event)
             return
 
@@ -434,33 +908,49 @@ class HighlightItem(QGraphicsRectItem):
             self.setCursor(Qt.CursorShape.ArrowCursor)
         super().hoverMoveEvent(event)
 
+    def hoverLeaveEvent(self, event):
+        self.unsetCursor()
+        super().hoverLeaveEvent(event)
+
     def mousePressEvent(self, event):
+        editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
             if hasattr(editor, 'floating_menu'):
                 editor.floating_menu.hide()
 
         if event.button() == Qt.MouseButton.RightButton:
-            if self.scene():
-                if self.comment_box: self.scene().removeItem(self.comment_box)
-                if self.comment_line: self.scene().removeItem(self.comment_line)
-                self.scene().removeItem(self)
+            if editor and hasattr(editor, 'save_to_history'):
+                editor.save_to_history()
+            sc = self.scene()
+            if sc:
+                if self.comment_box and self.comment_box.scene() == sc:
+                    sc.removeItem(self.comment_box)
+                if self.comment_line and self.comment_line.scene() == sc:
+                    sc.removeItem(self.comment_line)
+                sc.removeItem(self)
             event.accept()
             return
 
-        if self.scene() and self.scene().views():
-            editor = self.scene().views()[0].parent_editor
-            if hasattr(editor, 'floating_menu'):
-                editor.floating_menu.hide()
-            if hasattr(editor, 'save_to_history'):
-                editor.save_to_history()
-            if hasattr(editor, 'bring_to_front'):
-                editor.bring_to_front(self)
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        was_selected = self.isSelected()
+        if editor and hasattr(editor, '_capture_history_snapshot'):
+            self._pre_interaction_state = editor._capture_history_snapshot()
+        else:
+            self._pre_interaction_state = None
+        self._orig_pos_snap = QPointF(self.pos())
+        self._orig_rect_snap = QRectF(self.rect())
+
+        if editor and hasattr(editor, 'bring_to_front'):
+            editor.bring_to_front(self)
 
         super().mousePressEvent(event)
         r = self.rect()
         h = self.get_handle_size()
-        if event.pos().x() >= r.right() - h and event.pos().y() >= r.bottom() - h:
+        if was_selected and event.pos().x() >= r.right() - h and event.pos().y() >= r.bottom() - h:
             self.resizing = True
             self.orig_rect = QRectF(r)
             self.orig_scene_pos = event.scenePos()
@@ -480,12 +970,29 @@ class HighlightItem(QGraphicsRectItem):
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        self.resizing = False
-        super().mouseReleaseEvent(event)
+        editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
-            if hasattr(editor, 'show_floating_menu') and self.isSelected():
-                editor.show_floating_menu()
+
+        if self.resizing:
+            self.resizing = False
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+        changed = (
+            self._orig_pos_snap is not None and self.pos() != self._orig_pos_snap
+        ) or (
+            self._orig_rect_snap is not None and self.rect() != self._orig_rect_snap
+        )
+        if changed and self._pre_interaction_state is not None and editor and hasattr(editor, '_commit_history_snapshot'):
+            editor._commit_history_snapshot(self._pre_interaction_state)
+        self._pre_interaction_state = None
+        self._orig_pos_snap = None
+        self._orig_rect_snap = None
+
+        if editor and hasattr(editor, 'show_floating_menu') and self.isSelected():
+            editor.show_floating_menu()
 
     def paint(self, painter, option, widget=None):
         state = option.state
@@ -519,28 +1026,75 @@ class MovablePixmapItem(QGraphicsPixmapItem):
         self.type_str = item_type
         self.scale_x = 1.0
         self.scale_y = 1.0
+        self._rot_angle = 0.0
+        self._pre_interaction_state = None
+        self._orig_pos_snap = None
+        self._orig_scale_x_snap = None
+        self._orig_scale_y_snap = None
+
+    def _update_transform(self):
+        origin = self.transformOriginPoint()
+        ox, oy = origin.x(), origin.y()
+        t = QTransform()
+        t.translate(ox, oy)
+        t.rotate(self._rot_angle)
+        t.scale(self.scale_x, self.scale_y)
+        t.translate(-ox, -oy)
+        self.setTransform(t)
+
+    def rotation(self):
+        return self._rot_angle
+
+    def setRotation(self, angle):
+        self._rot_angle = float(angle)
+        super().setRotation(0.0)
+        self._update_transform()
+
+    def setTransformOriginPoint(self, *args):
+        if len(args) == 1:
+            pt = QPointF(args[0])
+        elif len(args) == 2:
+            pt = QPointF(float(args[0]), float(args[1]))
+        else:
+            raise TypeError("setTransformOriginPoint expects (QPointF) or (x, y)")
+        super().setTransformOriginPoint(pt)
+        self._update_transform()
 
     def setScale(self, scale):
         self.scale_x = float(scale)
         self.scale_y = float(scale)
-        self.setTransform(QTransform().scale(self.scale_x, self.scale_y))
+        self._update_transform()
 
     def setScaleXY(self, sx, sy):
         self.scale_x = float(sx)
         self.scale_y = float(sy)
-        self.setTransform(QTransform().scale(self.scale_x, self.scale_y))
+        self._update_transform()
 
     def get_handle_size(self):
         scale = max(self.scale_x, self.scale_y)
         if scale <= 0: scale = 1.0
         return 3.0 / scale
 
+    def get_handle_margins(self):
+        sx = self.scale_x if self.scale_x > 0 else 1.0
+        sy = self.scale_y if self.scale_y > 0 else 1.0
+        base_px = 4.0
+        if self.scene() and self.scene().views():
+            zoom = getattr(self.scene().views()[0].parent_editor, 'view_zoom', 1.0)
+            if zoom > 0:
+                base_px = max(3.0, min(12.0, 6.0 / zoom))
+        return (base_px / sx, base_px / sy)
+
     def get_handle_area(self, pos):
         rect = self.boundingRect()
-        h_size = self.get_handle_size()
+        if rect.width() <= 0 or rect.height() <= 0:
+            return None
+        hx, hy = self.get_handle_margins()
+        hx = min(hx, rect.width() * 0.45)
+        hy = min(hy, rect.height() * 0.45)
         x, y = pos.x(), pos.y()
-        in_right = x >= rect.right() - h_size
-        in_bottom = y >= rect.bottom() - h_size
+        in_right = x >= rect.right() - hx
+        in_bottom = y >= rect.bottom() - hy
         
         if in_right and in_bottom:
             return "corner"
@@ -608,16 +1162,55 @@ class MovablePixmapItem(QGraphicsPixmapItem):
             self.setPixmap(pixmap)
         elif self.type_str == "brush":
             if hasattr(self, 'drawing_points') and self.drawing_points:
+                pad = bw + 2.0
+                min_x = min(p[0] for p in self.drawing_points)
+                max_x = max(p[0] for p in self.drawing_points)
+                min_y = min(p[1] for p in self.drawing_points)
+                max_y = max(p[1] for p in self.drawing_points)
                 existing_pm = self.pixmap()
-                if not existing_pm.isNull() and existing_pm.width() > 0 and existing_pm.height() > 0:
+                has_existing = (not existing_pm.isNull() and existing_pm.width() > 0 and existing_pm.height() > 0)
+                if (
+                    has_existing
+                    and min_x >= pad - 0.5
+                    and min_y >= pad - 0.5
+                    and max_x + pad <= existing_pm.width() + 0.5
+                    and max_y + pad <= existing_pm.height() + 0.5
+                ):
                     w = existing_pm.width()
                     h = existing_pm.height()
                 else:
-                    pad = bw + 2
-                    max_x = max(p[0] for p in self.drawing_points)
-                    max_y = max(p[1] for p in self.drawing_points)
-                    w = max(1, int(max_x + pad))
-                    h = max(1, int(max_y + pad))
+                    old_anchor = self.mapToScene(QPointF(min_x, min_y)) if has_existing and self.scene() else None
+                    dx = max(0.0, pad - min_x)
+                    dy = max(0.0, pad - min_y)
+                    if dx > 0.0 or dy > 0.0:
+                        self.drawing_points = [(p[0] + dx, p[1] + dy) for p in self.drawing_points]
+                        min_x += dx
+                        max_x += dx
+                        min_y += dy
+                        max_y += dy
+                    req_w = max(1, int(math.ceil(max_x + pad)))
+                    req_h = max(1, int(math.ceil(max_y + pad)))
+                    w = max(existing_pm.width(), req_w) if has_existing else req_w
+                    h = max(existing_pm.height(), req_h) if has_existing else req_h
+                    pixmap = QPixmap(w, h)
+                    pixmap.fill(Qt.GlobalColor.transparent)
+                    painter = QPainter(pixmap)
+                    pen = QPen(self.color, bw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                    painter.setPen(pen)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    path = QPainterPath()
+                    for i, p in enumerate(self.drawing_points):
+                        if i == 0:
+                            path.moveTo(p[0], p[1])
+                        else:
+                            path.lineTo(p[0], p[1])
+                    painter.drawPath(path)
+                    painter.end()
+                    self.setPixmap(pixmap)
+                    if old_anchor is not None:
+                        new_anchor = self.mapToScene(QPointF(min_x, min_y))
+                        self.setPos(self.pos() + (old_anchor - new_anchor))
+                    return
                 pixmap = QPixmap(w, h)
                 pixmap.fill(Qt.GlobalColor.transparent)
                 painter = QPainter(pixmap)
@@ -643,7 +1236,8 @@ class MovablePixmapItem(QGraphicsPixmapItem):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
-        if editor and editor.current_tool is not None:
+        if (editor and editor.current_tool is not None) or not self.isSelected():
+            self.unsetCursor()
             super().hoverMoveEvent(event)
             return
 
@@ -658,25 +1252,44 @@ class MovablePixmapItem(QGraphicsPixmapItem):
             self.setCursor(Qt.CursorShape.ArrowCursor)
         super().hoverMoveEvent(event)
 
+    def hoverLeaveEvent(self, event):
+        self.unsetCursor()
+        super().hoverLeaveEvent(event)
+
     def mousePressEvent(self, event):
+        editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
             if hasattr(editor, 'floating_menu'):
                 editor.floating_menu.hide()
-            if hasattr(editor, 'save_to_history'):
-                editor.save_to_history()
-            if hasattr(editor, 'bring_to_front'):
-                editor.bring_to_front(self)
 
         if event.button() == Qt.MouseButton.RightButton:
+            if editor and hasattr(editor, 'save_to_history'):
+                editor.save_to_history()
             if self.scene():
                 self.scene().removeItem(self)
             event.accept()
             return
-            
+
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        was_selected = self.isSelected()
+        if editor and hasattr(editor, '_capture_history_snapshot'):
+            self._pre_interaction_state = editor._capture_history_snapshot()
+        else:
+            self._pre_interaction_state = None
+        self._orig_pos_snap = QPointF(self.pos())
+        self._orig_scale_x_snap = self.scale_x
+        self._orig_scale_y_snap = self.scale_y
+
+        if editor and hasattr(editor, 'bring_to_front'):
+            editor.bring_to_front(self)
+
         super().mousePressEvent(event)
-        
-        area = self.get_handle_area(event.pos())
+
+        area = self.get_handle_area(event.pos()) if was_selected else None
         if area:
             self.setSelected(True)
             self.resizing = True
@@ -684,20 +1297,27 @@ class MovablePixmapItem(QGraphicsPixmapItem):
             self.orig_scale_x = self.scale_x
             self.orig_scale_y = self.scale_y
             self.orig_scene_pos = event.scenePos()
+            self.orig_top_left_scene = self.mapToScene(QPointF(0, 0))
             event.accept()
         else:
             self.resizing = False
 
     def mouseMoveEvent(self, event):
         if self.resizing:
+            rect = self.boundingRect()
+            if rect.width() <= 0 or rect.height() <= 0:
+                event.accept()
+                return
             diff = event.scenePos() - self.orig_scene_pos
             # Map the scene diff to the item's local rotation orientation
             trans = QTransform().rotate(-self.rotation())
             local_diff = trans.map(diff)
             
-            rect = self.boundingRect()
             orig_scene_width = rect.width() * self.orig_scale_x
             orig_scene_height = rect.height() * self.orig_scale_y
+            if orig_scene_width <= 0 or orig_scene_height <= 0:
+                event.accept()
+                return
             
             new_scale_x = self.orig_scale_x
             new_scale_y = self.orig_scale_y
@@ -718,26 +1338,43 @@ class MovablePixmapItem(QGraphicsPixmapItem):
                     new_scale_y = new_scene_height / rect.height()
                     
             self.setScaleXY(new_scale_x, new_scale_y)
+            if hasattr(self, 'orig_top_left_scene'):
+                delta_tl = self.orig_top_left_scene - self.mapToScene(QPointF(0, 0))
+                self.setPos(self.pos() + delta_tl)
             event.accept()
         else:
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        editor = None
+        if self.scene() and self.scene().views():
+            editor = self.scene().views()[0].parent_editor
+
         if self.resizing:
             self.resizing = False
-            if self.scene() and self.scene().views():
-                editor = self.scene().views()[0].parent_editor
-                if hasattr(editor, 'last_scales'):
-                    # Save the max scale to use for new items
-                    editor.last_scales[self.type_str] = max(self.scale_x, self.scale_y)
+            if editor and hasattr(editor, 'last_scales'):
+                # Save the max scale to use for new items
+                editor.last_scales[self.type_str] = max(self.scale_x, self.scale_y)
             event.accept()
         else:
             super().mouseReleaseEvent(event)
 
-        if self.scene() and self.scene().views():
-            editor = self.scene().views()[0].parent_editor
-            if hasattr(editor, 'show_floating_menu') and self.isSelected():
-                editor.show_floating_menu()
+        changed = (
+            self._orig_pos_snap is not None and self.pos() != self._orig_pos_snap
+        ) or (
+            self._orig_scale_x_snap is not None and self.scale_x != self._orig_scale_x_snap
+        ) or (
+            self._orig_scale_y_snap is not None and self.scale_y != self._orig_scale_y_snap
+        )
+        if changed and self._pre_interaction_state is not None and editor and hasattr(editor, '_commit_history_snapshot'):
+            editor._commit_history_snapshot(self._pre_interaction_state)
+        self._pre_interaction_state = None
+        self._orig_pos_snap = None
+        self._orig_scale_x_snap = None
+        self._orig_scale_y_snap = None
+
+        if editor and hasattr(editor, 'show_floating_menu') and self.isSelected():
+            editor.show_floating_menu()
 
     def paint(self, painter, option, widget=None):
         state = option.state
@@ -823,6 +1460,9 @@ class FloatingMenu(QWidget):
         self.btn_delete.setToolTip("Delete Item")
         self.btn_delete.clicked.connect(self.editor.delete_selected)
         self.layout.addWidget(self.btn_delete)
+
+        for btn in (self.btn_comment, self.btn_color, self.btn_fill, self.btn_duplicate, self.btn_delete):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         
         # Give the floating menu its own cursor so it doesn't inherit the view's crosshair
         self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -830,11 +1470,15 @@ class FloatingMenu(QWidget):
         self.hide()
 
     def show_for_item(self, item):
-        self.btn_comment.setVisible(item.type_str == "highlight")
-        self.btn_color.setVisible(item.type_str in ["text", "check", "cross", "rect", "circle", "triangle", "highlight"])
-        self.btn_fill.setVisible(item.type_str in ["rect", "circle", "triangle"])
+        type_str = getattr(item, 'type_str', None)
+        if not type_str:
+            self.hide()
+            return
+        self.btn_comment.setVisible(type_str == "highlight")
+        self.btn_color.setVisible(type_str in ["text", "check", "cross", "rect", "circle", "triangle", "line", "brush", "highlight"])
+        self.btn_fill.setVisible(type_str in ["rect", "circle", "triangle"])
         
-        if item.type_str in ["rect", "circle", "triangle"]:
+        if type_str in ["rect", "circle", "triangle"]:
             filled = getattr(item, 'filled', False)
             self.btn_fill.setText("🟩" if filled else "⬛")
             
@@ -886,12 +1530,12 @@ class SearchHighlightItem(QGraphicsRectItem):
 
     def update_style(self):
         if self.is_active:
-            self.setZValue(6.0)
+            self.setZValue(5001.0)
             self._fill_color = QColor(255, 140, 0, 190)
             self._border_color = QColor(230, 70, 0, 255)
             self._border_width = 2
         else:
-            self.setZValue(5.0)
+            self.setZValue(5000.0)
             self._fill_color = QColor(255, 235, 59, 130)
             self._border_color = QColor(230, 180, 0, 180)
             self._border_width = 1
@@ -921,16 +1565,19 @@ class SearchLineEdit(QLineEdit):
             event.accept()
             return
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                if self.parent_editor:
+            if self.parent_editor:
+                timer = getattr(self.parent_editor, '_search_debounce_timer', None)
+                if timer is not None and timer.isActive():
+                    timer.stop()
+                    self.parent_editor.perform_search()
+                    event.accept()
+                    return
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                     self.parent_editor.search_prev()
-                event.accept()
-                return
-            else:
-                if self.parent_editor:
+                else:
                     self.parent_editor.search_next()
-                event.accept()
-                return
+            event.accept()
+            return
         super().keyPressEvent(event)
 
 
@@ -969,11 +1616,20 @@ class PDFGraphicsView(QGraphicsView):
             else:
                 self.parent_editor.ghost_item.setPos(scene_pos.x() - (rect.width()*scale) / 2, scene_pos.y() - (rect.height()*scale) / 2)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.parent_editor:
+            if hasattr(self.parent_editor, 'show_floating_menu'):
+                self.parent_editor.show_floating_menu()
+            if self.parent_editor.doc and self.parent_editor.pdf_bg_items and hasattr(self.parent_editor, '_zoom_rerender_timer'):
+                self.parent_editor._zoom_rerender_timer.start(80)
+
     def wheelEvent(self, event: QWheelEvent):
-        if event.modifiers() == Qt.KeyboardModifier.ControlModifier:
-            if event.angleDelta().y() > 0:
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            dy = event.angleDelta().y()
+            if dy > 0:
                 self.parent_editor.zoom_in()
-            else:
+            elif dy < 0:
                 self.parent_editor.zoom_out()
             event.accept()
         else:
@@ -992,14 +1648,7 @@ class PDFGraphicsView(QGraphicsView):
                 event.accept()
                 return
             elif event.button() == Qt.MouseButton.RightButton:
-                self.parent_editor.current_tool = None
-                if self.parent_editor.ghost_item:
-                    self.scene().removeItem(self.parent_editor.ghost_item)
-                    self.parent_editor.ghost_item = None
-                if self.parent_editor.highlight_preview_item:
-                    self.scene().removeItem(self.parent_editor.highlight_preview_item)
-                    self.parent_editor.highlight_preview_item = None
-                self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+                self.parent_editor.cancel_active_tool()
                 event.accept()
                 return
         super().mousePressEvent(event)
@@ -1020,18 +1669,15 @@ class PDFGraphicsView(QGraphicsView):
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
-            if self.parent_editor.current_tool:
-                self.parent_editor.current_tool = None
-                if self.parent_editor.ghost_item:
-                    self.scene().removeItem(self.parent_editor.ghost_item)
-                    self.parent_editor.ghost_item = None
-                if self.parent_editor.highlight_preview_item:
-                    self.scene().removeItem(self.parent_editor.highlight_preview_item)
-                    self.parent_editor.highlight_preview_item = None
-                self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+            if (
+                self.parent_editor.current_tool
+                or getattr(self.parent_editor, 'is_drawing', False)
+                or getattr(self.parent_editor, 'highlight_drag_start', None) is not None
+            ):
+                self.parent_editor.cancel_active_tool()
                 event.accept()
                 return
-            elif getattr(self.parent_editor, 'search_matches', None):
+            elif hasattr(self.parent_editor, 'search_input') and self.parent_editor.search_input.text():
                 self.parent_editor.search_input.clear()
                 event.accept()
                 return
@@ -1043,9 +1689,12 @@ class PDFGraphicsView(QGraphicsView):
 
         # Arrow keys: move selected element by 1px, otherwise scroll
         if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
-            selected = self.scene().selectedItems()
+            selected = [
+                item for item in self.scene().selectedItems()
+                if item.flags() & item.GraphicsItemFlag.ItemIsMovable
+            ]
             if selected:
-                self.parent_editor.save_to_history()
+                self.parent_editor._save_history_coalesced("nudge")
                 dx, dy = 0, 0
                 if event.key() == Qt.Key.Key_Left:
                     dx = -1
@@ -1055,8 +1704,15 @@ class PDFGraphicsView(QGraphicsView):
                     dy = -1
                 elif event.key() == Qt.Key.Key_Down:
                     dy = 1
+                moved_text = False
                 for item in selected:
                     item.moveBy(dx, dy)
+                    if isinstance(item, MovableTextItem):
+                        moved_text = True
+                if hasattr(self.parent_editor, 'show_floating_menu'):
+                    self.parent_editor.show_floating_menu()
+                if moved_text and hasattr(self.parent_editor, 'schedule_search_refresh_if_active'):
+                    self.parent_editor.schedule_search_refresh_if_active()
                 event.accept()
                 return
 
@@ -1080,7 +1736,7 @@ class PDFEditor(QMainWindow):
         try:
             version_file = resource_path("version.json")
             if os.path.exists(version_file):
-                with open(version_file, "r", encoding="utf-8") as f:
+                with open(version_file, "r", encoding="utf-8-sig") as f:
                     loaded_info = json.load(f)
                     if isinstance(loaded_info, dict):
                         self.build_info.update(loaded_info)
@@ -1090,6 +1746,7 @@ class PDFEditor(QMainWindow):
         self.doc = None
         self.original_pdf_bytes = None
         self.original_filename = None
+        self.pages_modified = False
         self.current_tool = None
         self.ghost_item = None
         self.last_scales = {}
@@ -1103,11 +1760,22 @@ class PDFEditor(QMainWindow):
         self.search_matches = []
         self.current_search_index = -1
         self.search_highlight_items = []
+        self._search_truncated = False
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.setInterval(180)
+        self._search_debounce_timer.timeout.connect(self.perform_search)
         
         # Undo/Redo history
         self.undo_stack = []
         self.redo_stack = []
         self.max_history = 254
+        self._pixmap_png_cache = OrderedDict()
+        self._history_coalesce_key = None
+        self._history_coalesce_timer = QTimer(self)
+        self._history_coalesce_timer.setSingleShot(True)
+        self._history_coalesce_timer.setInterval(400)
+        self._history_coalesce_timer.timeout.connect(self._reset_history_coalesce)
         
         # Z-order counters to manage stacking
         self.z_highlight = 10.0
@@ -1118,7 +1786,12 @@ class PDFEditor(QMainWindow):
         self.current_drawing_points = []
         self.current_drawing_path = None
         
-        app_data_dir = os.path.join(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation), "MinimalPDFEditor")
+        raw_app_data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+        legacy_nested_sig = os.path.join(raw_app_data, "MinimalPDFEditor", "signature.png")
+        if os.path.basename(os.path.normpath(raw_app_data)).lower() == "minimalpdfeditor":
+            app_data_dir = raw_app_data
+        else:
+            app_data_dir = os.path.join(raw_app_data, "MinimalPDFEditor")
         os.makedirs(app_data_dir, exist_ok=True)
         self.signature_path = os.path.join(app_data_dir, "signature.png")
         
@@ -1127,8 +1800,9 @@ class PDFEditor(QMainWindow):
         if saved_sig and os.path.exists(saved_sig):
             self.signature_path = saved_sig
         elif not os.path.exists(self.signature_path):
-            # Fallback search across legacy script and exe directories to migrate existing signature
+            # Fallback search across legacy nested/script/exe directories to migrate existing signature
             candidate_paths = [
+                legacy_nested_sig,
                 os.path.join(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation), "signature.png"),
                 os.path.join(os.path.expanduser("~"), "AppData", "Local", "main", "signature.png"),
                 os.path.join(os.path.expanduser("~"), "AppData", "Local", "python", "signature.png"),
@@ -1136,9 +1810,8 @@ class PDFEditor(QMainWindow):
                 os.path.join(os.path.dirname(__file__), "signature.png")
             ]
             for candidate in candidate_paths:
-                if os.path.exists(candidate) and candidate != self.signature_path:
+                if os.path.exists(candidate) and os.path.abspath(candidate) != os.path.abspath(self.signature_path):
                     try:
-                        import shutil
                         shutil.copy2(candidate, self.signature_path)
                         logger.info(f"Restored existing signature from {candidate}")
                         break
@@ -1148,17 +1821,22 @@ class PDFEditor(QMainWindow):
         self.page_rects = [] # stores (page_num, start_y, height)
         self.pdf_bg_items = []
         self._rendered_pdf_scale = None
+        self._page_rendered_scales = {}
+        self._hires_page_lru = OrderedDict()
+        self._max_hires_pages = 12
+        self._lowres_placeholder_scale = 0.35
         self._zoom_rerender_timer = QTimer(self)
         self._zoom_rerender_timer.setSingleShot(True)
         self._zoom_rerender_timer.timeout.connect(self.refresh_pdf_page_pixmaps)
         self.current_pdf_dir = None
         self.session_save_dir = None
         
-        # Load last zoom or default to 1.0
+        # Load last zoom or default to 1.0 (validated & clamped)
         try:
-            self.view_zoom = float(self.settings.value("view_zoom", 1.0))
+            loaded_zoom = float(self.settings.value("view_zoom", 1.0))
         except (TypeError, ValueError):
-            self.view_zoom = 1.0
+            loaded_zoom = 1.0
+        self.view_zoom = self._clamp_zoom(loaded_zoom)
         
         # Central widget and layout
         self.central_widget = QWidget()
@@ -1294,13 +1972,13 @@ class PDFEditor(QMainWindow):
         self.toolbar1.addSeparator()
 
         self.btn_undo = QPushButton("⏪ Undo")
-        self.btn_undo.setShortcut("Ctrl+Z")
+        self.btn_undo.setToolTip("Undo (Ctrl+Z)")
         self.btn_undo.clicked.connect(self.undo)
         self.btn_undo.setEnabled(False)
         self.toolbar1.addWidget(self.btn_undo)
 
         self.btn_redo = QPushButton("⏩ Redo")
-        self.btn_redo.setShortcut("Ctrl+Y")
+        self.btn_redo.setToolTip("Redo (Ctrl+Y)")
         self.btn_redo.clicked.connect(self.redo)
         self.btn_redo.setEnabled(False)
         self.toolbar1.addWidget(self.btn_redo)
@@ -1585,11 +2263,17 @@ class PDFEditor(QMainWindow):
         self.btn_del_page.clicked.connect(self.delete_current_page)
         self.toolbar3.addWidget(self.btn_del_page)
 
+        # Prevent toolbar action buttons from stealing keyboard focus from the canvas
+        for tb in (self.toolbar1, self.toolbar2, self.toolbar3):
+            for btn in tb.findChildren(QPushButton):
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
         # Graphics View
         self.scene = QGraphicsScene()
         self.scene.selectionChanged.connect(self.on_selection_changed)
         self.view = PDFGraphicsView(self.scene, self)
         self.view.verticalScrollBar().valueChanged.connect(self.on_scroll_changed)
+        self.view.horizontalScrollBar().valueChanged.connect(self.on_scroll_changed)
         self.layout.addWidget(self.view)
         
         self.floating_menu = FloatingMenu(self)
@@ -1597,6 +2281,14 @@ class PDFEditor(QMainWindow):
         self.apply_zoom()
         
         self.update_undo_redo_buttons()
+
+        # Undo/Redo shortcuts (decoupled from button setText so dynamic labels never wipe them)
+        self.shortcut_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self.shortcut_undo.activated.connect(self._on_undo_shortcut)
+        self.shortcut_redo = QShortcut(QKeySequence("Ctrl+Y"), self)
+        self.shortcut_redo.activated.connect(self._on_redo_shortcut)
+        self.shortcut_redo_alt = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self.shortcut_redo_alt.activated.connect(self._on_redo_shortcut)
 
         # Search shortcuts
         self.shortcut_find = QShortcut(QKeySequence("Ctrl+F"), self)
@@ -1612,6 +2304,21 @@ class PDFEditor(QMainWindow):
 
         self._screen_change_connected = False
 
+    def _close_doc(self):
+        if getattr(self, "doc", None) is not None:
+            try:
+                self.doc.close()
+            except Exception:
+                pass
+            self.doc = None
+
+    def closeEvent(self, event):
+        self._zoom_rerender_timer.stop()
+        self._search_debounce_timer.stop()
+        self._history_coalesce_timer.stop()
+        self._close_doc()
+        super().closeEvent(event)
+
     def showEvent(self, event):
         super().showEvent(event)
         if not self._screen_change_connected and self.windowHandle() is not None:
@@ -1623,12 +2330,97 @@ class PDFEditor(QMainWindow):
     def create_app_icon(self):
         return load_app_icon()
 
+    @staticmethod
+    def _clamp_zoom(val):
+        try:
+            z = float(val)
+        except (TypeError, ValueError):
+            return 1.0
+        if not math.isfinite(z) or z <= 0.0:
+            return 1.0
+        return max(MIN_VIEW_ZOOM, min(MAX_VIEW_ZOOM, z))
+
+    def _on_undo_shortcut(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.undo()
+            return
+        if isinstance(fw, QAbstractSpinBox):
+            le = fw.lineEdit()
+            if le is not None:
+                le.undo()
+            return
+        if isinstance(fw, QPlainTextEdit):
+            fw.undo()
+            return
+        self.undo()
+
+    def _on_redo_shortcut(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.redo()
+            return
+        if isinstance(fw, QAbstractSpinBox):
+            le = fw.lineEdit()
+            if le is not None:
+                le.redo()
+            return
+        if isinstance(fw, QPlainTextEdit):
+            fw.redo()
+            return
+        self.redo()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            fw = QApplication.focusWidget()
+            if not isinstance(fw, (QLineEdit, QAbstractSpinBox, QPlainTextEdit)):
+                if (
+                    self.current_tool
+                    or self.is_drawing
+                    or self.highlight_drag_start is not None
+                ):
+                    self.cancel_active_tool()
+                    self.view.setFocus()
+                    event.accept()
+                    return
+                if hasattr(self, 'search_input') and self.search_input.text():
+                    self.search_input.clear()
+                    self.view.setFocus()
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
+
+    def _safe_remove_scene_item(self, item):
+        if item is None or not hasattr(self, 'scene') or self.scene is None:
+            return
+        try:
+            if item.scene() == self.scene:
+                self.scene.removeItem(item)
+        except RuntimeError:
+            pass
+
+    def cancel_active_tool(self):
+        self._safe_remove_scene_item(self.ghost_item)
+        self.ghost_item = None
+        self._safe_remove_scene_item(self.highlight_preview_item)
+        self.highlight_preview_item = None
+        self._safe_remove_scene_item(self.current_drawing_path)
+        self.current_drawing_path = None
+        self.is_drawing = False
+        self.current_drawing_points = []
+        self.highlight_drag_start = None
+        self.current_tool = None
+        if hasattr(self, 'floating_menu'):
+            self.floating_menu.hide()
+        if hasattr(self, 'view') and self.view is not None:
+            self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+
     def zoom_in(self):
-        self.view_zoom *= 1.2
+        self.view_zoom = self._clamp_zoom(self.view_zoom * 1.2)
         self.apply_zoom()
 
     def zoom_out(self):
-        self.view_zoom /= 1.2
+        self.view_zoom = self._clamp_zoom(self.view_zoom / 1.2)
         self.apply_zoom()
         
     def reset_zoom(self):
@@ -1636,10 +2428,15 @@ class PDFEditor(QMainWindow):
         self.apply_zoom()
 
     def apply_zoom(self):
+        self.view_zoom = self._clamp_zoom(self.view_zoom)
         self.settings.setValue("view_zoom", self.view_zoom)
         transform = QTransform()
         transform.scale(self.view_zoom, self.view_zoom)
         self.view.setTransform(transform)
+        if hasattr(self, 'floating_menu'):
+            self.show_floating_menu()
+        if hasattr(self, 'lbl_page_info'):
+            self.update_page_info()
         if self.doc and self.pdf_bg_items:
             self._zoom_rerender_timer.start(120)
 
@@ -1701,7 +2498,7 @@ class PDFEditor(QMainWindow):
         log_content = "Log file not found."
         if os.path.exists(LOG_PATH):
             try:
-                with open(LOG_PATH, "r", encoding="utf-8") as f:
+                with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
                     log_content = f.read()
             except Exception as e:
                 log_content = f"Error reading log file: {e}"
@@ -1750,26 +2547,23 @@ class PDFEditor(QMainWindow):
 
     def set_as_default_pdf_editor(self):
         system = platform.system()
+        is_frozen = bool(getattr(sys, 'frozen', False))
         
         if system == "Windows":
             if winreg is None:
                 QMessageBox.warning(self, "Not Supported", "Registry operations are only supported on Windows.")
-                return
+                return False
 
-            # Use full path to python executable and current script, or just exe if frozen
-            if getattr(sys, 'frozen', False):
-                app_path = sys.executable
+            if is_frozen:
+                command = f'"{sys.executable}" "%1"'
+                default_icon = f'"{sys.executable}",0'
             else:
-                app_path = f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}"'
-            
-            # We need to quote the app path if it contains spaces (which it likely does on Windows)
-            if getattr(sys, 'frozen', False):
-                command = f'"{app_path}" "%1"'
-            else:
-                command = f'{app_path} "%1"'
+                command = f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}" "%1"'
+                icon_file = get_preferred_app_icon_path()
+                default_icon = f'"{icon_file}",0' if icon_file.lower().endswith(".ico") else f'"{sys.executable}",0'
 
             prog_id = "MinimalPDFEditor.AssocFile.PDF"
-            exe_name = os.path.basename(sys.executable) if getattr(sys, 'frozen', False) else "python.exe"
+            exe_name = os.path.basename(sys.executable) if is_frozen else None
             
             try:
                 # Clean up legacy direct association that triggers Windows 10/11 UserChoice resets
@@ -1778,60 +2572,95 @@ class PDFEditor(QMainWindow):
                         val, _ = winreg.QueryValueEx(key, "")
                         if val == prog_id:
                             winreg.DeleteValue(key, "")
-                except Exception:
+                except OSError:
                     pass
 
                 # 1. Register ProgID
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\{prog_id}") as key:
                     winreg.SetValue(key, "", winreg.REG_SZ, "PDF Document")
+                    winreg.SetValueEx(key, "FriendlyTypeName", 0, winreg.REG_SZ, "PDF Document")
+                    with winreg.CreateKey(key, r"Application") as app_key:
+                        winreg.SetValueEx(app_key, "ApplicationName", 0, winreg.REG_SZ, "Minimal PDF Editor")
                     with winreg.CreateKey(key, r"DefaultIcon") as icon_key:
-                        winreg.SetValue(icon_key, "", winreg.REG_SZ, f'"{sys.executable}",0')
+                        winreg.SetValue(icon_key, "", winreg.REG_SZ, default_icon)
+                    with winreg.CreateKey(key, r"shell\open") as open_key:
+                        winreg.SetValueEx(open_key, "FriendlyAppName", 0, winreg.REG_SZ, "Minimal PDF Editor")
                     with winreg.CreateKey(key, r"shell\open\command") as cmd_key:
                         winreg.SetValue(cmd_key, "", winreg.REG_SZ, command)
                 
-                # 2. Register OpenWithProgids under .pdf to avoid hash-check issues
+                # 2. Register OpenWithProgids under .pdf using REG_NONE per Windows Shell spec
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\.pdf\OpenWithProgids") as key:
-                    winreg.SetValueEx(key, prog_id, 0, winreg.REG_SZ, "")
+                    winreg.SetValueEx(key, prog_id, 0, winreg.REG_NONE, b"")
                     
-                # 3. Register as an Application
-                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\Applications\{exe_name}\shell\open\command") as key:
-                    winreg.SetValue(key, "", winreg.REG_SZ, command)
+                # 3. Register under Applications\<exe_name> ONLY in frozen mode (never hijack python.exe!)
+                if is_frozen and exe_name:
+                    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\Applications\{exe_name}") as app_root:
+                        winreg.SetValueEx(app_root, "FriendlyAppName", 0, winreg.REG_SZ, "Minimal PDF Editor")
+                        with winreg.CreateKey(app_root, r"SupportedTypes") as sup_key:
+                            winreg.SetValueEx(sup_key, ".pdf", 0, winreg.REG_SZ, "")
+                        with winreg.CreateKey(app_root, r"shell\open\command") as cmd_key:
+                            winreg.SetValue(cmd_key, "", winreg.REG_SZ, command)
                     
-                # 4. Add to Explorer FileExts OpenWithProgids list
+                # 4. Add to Explorer FileExts OpenWithProgids list using REG_NONE
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\OpenWithProgids") as key:
-                    winreg.SetValueEx(key, prog_id, 0, winreg.REG_SZ, "")
+                    winreg.SetValueEx(key, prog_id, 0, winreg.REG_NONE, b"")
+
+                # 5. Notify Windows Shell to refresh file associations immediately
+                try:
+                    import ctypes
+                    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+                    shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+                except Exception as notify_err:
+                    logger.debug(f"SHChangeNotify skipped: {notify_err}")
                     
                 QMessageBox.information(self, "Success", 
                     "Minimal PDF Editor has been registered in the Windows registry as a valid PDF handler.\n\n"
                     "Windows 10/11 will no longer block or reset the association. You can now use 'Open with' -> 'Choose another app', "
                     "select 'Minimal PDF Editor', and choose 'Always' to set it as default.")
                 logger.info("Successfully registered as a PDF handler on Windows")
+                return True
             except Exception as e:
                 logger.error(f"Failed to set as default PDF editor on Windows: {e}")
                 QMessageBox.critical(self, "Error", f"Failed to set as default PDF editor: {e}")
+                return False
 
         elif system == "Linux":
             try:
-                if getattr(sys, 'frozen', False):
-                    app_path = sys.executable
+                if is_frozen:
+                    exec_cmd = f"{_escape_desktop_exec_arg(sys.executable)} %f"
                 else:
-                    app_path = f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}"'
-                
-                desktop_content = f"""[Desktop Entry]
-Name=Minimal PDF Editor
-Comment=Edit PDF files
-Exec={app_path} %f
-Terminal=false
-Type=Application
-Icon={resource_path('icon.png')}
-MimeType=application/pdf;
-Categories=Office;Graphics;
-"""
+                    exec_cmd = f"{_escape_desktop_exec_arg(sys.executable)} {_escape_desktop_exec_arg(os.path.abspath(sys.argv[0]))} %f"
+
+                # Copy icon to a persistent XDG icon path so frozen _MEIPASS cleanup never breaks it
+                src_icon = resource_path("icon.png")
+                icon_entry = src_icon
+                try:
+                    icon_dest_dir = os.path.expanduser("~/.local/share/icons/hicolor/256x256/apps")
+                    os.makedirs(icon_dest_dir, exist_ok=True)
+                    icon_dest = os.path.join(icon_dest_dir, "minimal-pdf-editor.png")
+                    if os.path.isfile(src_icon):
+                        shutil.copy2(src_icon, icon_dest)
+                        icon_entry = icon_dest
+                except OSError as icon_err:
+                    logger.warning(f"Could not install persistent desktop icon: {icon_err}")
+
+                icon_entry_clean = str(icon_entry).replace("\r", "").replace("\n", "")
+                desktop_content = (
+                    "[Desktop Entry]\n"
+                    "Name=Minimal PDF Editor\n"
+                    "Comment=Edit PDF files\n"
+                    f"Exec={exec_cmd}\n"
+                    "Terminal=false\n"
+                    "Type=Application\n"
+                    f"Icon={icon_entry_clean}\n"
+                    "MimeType=application/pdf;\n"
+                    "Categories=Office;Graphics;\n"
+                )
                 desktop_dir = os.path.expanduser("~/.local/share/applications")
                 os.makedirs(desktop_dir, exist_ok=True)
                 desktop_file = os.path.join(desktop_dir, "minimal-pdf-editor.desktop")
                 
-                with open(desktop_file, "w") as f:
+                with open(desktop_file, "w", encoding="utf-8") as f:
                     f.write(desktop_content)
                 
                 # Update mime database and set as default
@@ -1839,9 +2668,11 @@ Categories=Office;Graphics;
                 
                 QMessageBox.information(self, "Success", "Minimal PDF Editor has been registered and set as the default PDF viewer via xdg-mime.")
                 logger.info("Successfully registered as default PDF handler on Linux")
+                return True
             except Exception as e:
                 logger.error(f"Failed to set as default PDF editor on Linux: {e}")
                 QMessageBox.critical(self, "Error", f"Failed to set as default PDF editor: {e}")
+                return False
                 
         elif system == "Darwin": # macOS
             QMessageBox.information(self, "macOS Information", 
@@ -1851,8 +2682,10 @@ Categories=Office;Graphics;
                 "3. Under 'Open with:', select 'Minimal PDF Editor'.\n"
                 "4. Click 'Change All...'.\n\n"
                 "If you are using a built .app bundle, this association is handled automatically if configured in the build settings.")
+            return True
         else:
             QMessageBox.warning(self, "Not Supported", f"Setting default editor is not yet implemented for {system}.")
+            return False
 
     def check_first_run(self):
         if not self.settings.value("asked_for_default", False, type=bool):
@@ -1861,37 +2694,58 @@ Categories=Office;Graphics;
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
             
             if reply == QMessageBox.StandardButton.Yes:
-                self.set_as_default_pdf_editor()
-            
-            self.settings.setValue("asked_for_default", True)
+                if self.set_as_default_pdf_editor():
+                    self.settings.setValue("asked_for_default", True)
+            elif reply == QMessageBox.StandardButton.No:
+                self.settings.setValue("asked_for_default", True)
 
     def show_floating_menu(self):
         if not hasattr(self, 'scene') or self.scene is None: return
+        if self.current_tool is not None:
+            self.floating_menu.hide()
+            return
         try:
             items = self.scene.selectedItems()
         except (RuntimeError, AttributeError):
             return
         if len(items) == 1:
             item = items[0]
-            self.floating_menu.show_for_item(item)
-            
+            if not getattr(item, 'type_str', None):
+                self.floating_menu.hide()
+                return
+
             rect = item.sceneBoundingRect()
+            vp_rect = self.view.viewport().rect()
+            if vp_rect.width() <= 0 or vp_rect.height() <= 0:
+                self.floating_menu.hide()
+                return
+            visible_scene = self.view.mapToScene(vp_rect).boundingRect()
+            if not visible_scene.intersects(rect):
+                self.floating_menu.hide()
+                return
+
+            self.floating_menu.show_for_item(item)
+
             top_center_scene = QPointF(rect.center().x(), rect.top())
             view_pos = self.view.mapFromScene(top_center_scene)
-            
-            x = view_pos.x() - (self.floating_menu.width() // 2)
-            y = view_pos.y() - self.floating_menu.height() - 15
-            
-            if x < 10:
-                x = 10
-            elif x + self.floating_menu.width() > self.view.width() - 10:
-                x = self.view.width() - self.floating_menu.width() - 10
-                
+
+            menu_w = self.floating_menu.width()
+            menu_h = self.floating_menu.height()
+            max_x = max(10, vp_rect.width() - menu_w - 10)
+            max_y = max(10, vp_rect.height() - menu_h - 10)
+
+            x = view_pos.x() - (menu_w // 2)
+            y = view_pos.y() - menu_h - 15
+
+            x = max(10, min(x, max_x))
+
             if y < 10:
                 bottom_center_scene = QPointF(rect.center().x(), rect.bottom())
                 bottom_view_pos = self.view.mapFromScene(bottom_center_scene)
                 y = bottom_view_pos.y() + 15
-                
+
+            y = max(10, min(y, max_y))
+
             self.floating_menu.move(int(x), int(y))
             self.floating_menu.raise_()
         else:
@@ -1912,14 +2766,11 @@ Categories=Office;Graphics;
 
     def activate_highlight(self):
         if not self.doc: return
-        # Cancel any active tool first
-        if self.current_tool:
-            if self.ghost_item:
-                self.scene.removeItem(self.ghost_item)
-                self.ghost_item = None
-            self.current_tool = None
+        self.cancel_active_tool()
+        self.scene.clearSelection()
         self.current_tool = "highlight"
         self.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        self.view.setFocus()
 
     def add_comment_to_selected(self):
         items = self.scene.selectedItems()
@@ -1931,6 +2782,8 @@ Categories=Office;Graphics;
             if ok:
                 self.save_to_history()
                 item.set_comment(text)
+                if text:
+                    self.bring_to_front(item)
                 self.floating_menu.hide()
 
     def change_selected_color(self):
@@ -1981,6 +2834,7 @@ Categories=Office;Graphics;
         target_scene_pos = self.view.mapToScene(cursor_view_pos)
         
         new_item = None
+        pending_comment = ""
         
         if isinstance(src_item, MovableTextItem):
             new_item = MovableTextItem(
@@ -2001,46 +2855,63 @@ Categories=Office;Graphics;
                 img_path=getattr(src_item, 'img_path', None),
                 item_type=src_item.type_str
             )
-            new_item.color = getattr(src_item, 'color', Qt.GlobalColor.black)
+            src_color = getattr(src_item, 'color', Qt.GlobalColor.black)
+            new_item.color = QColor(src_color)
             new_item.filled = getattr(src_item, 'filled', False)
             new_item.border_width = getattr(src_item, 'border_width', 3)
-            new_item.scale_x = getattr(src_item, 'scale_x', src_item.scale())
-            new_item.scale_y = getattr(src_item, 'scale_y', src_item.scale())
+            sx = getattr(src_item, 'scale_x', 1.0)
+            sy = getattr(src_item, 'scale_y', 1.0)
             if hasattr(src_item, 'drawing_points'):
                 new_item.drawing_points = list(src_item.drawing_points)
-            new_item.setScale(src_item.scale())
+            new_item.setTransformOriginPoint(new_item.boundingRect().center())
+            new_item.setScaleXY(sx, sy)
             new_item.setRotation(src_item.rotation())
         elif isinstance(src_item, HighlightItem):
             new_item = HighlightItem(
                 QRectF(src_item.rect()),
-                src_item.highlight_color
+                QColor(src_item.highlight_color)
             )
             if hasattr(src_item, 'comment_text') and src_item.comment_text:
-                new_item.set_comment(src_item.comment_text)
+                pending_comment = src_item.comment_text
                 
         if new_item:
             rect = new_item.boundingRect()
-            scale = new_item.scale() if new_item.scale() > 0 else 1.0
-            new_item.setPos(target_scene_pos.x() - (rect.width() * scale) / 2.0, target_scene_pos.y() - (rect.height() * scale) / 2.0)
-            new_item.setTransformOriginPoint(rect.center())
-            self.bring_to_front(new_item)
+            if isinstance(new_item, MovablePixmapItem):
+                sx = new_item.scale_x if new_item.scale_x > 0 else 1.0
+                sy = new_item.scale_y if new_item.scale_y > 0 else 1.0
+                new_item.setTransformOriginPoint(rect.center())
+                new_item.setPos(target_scene_pos.x() - rect.center().x(), target_scene_pos.y() - rect.center().y())
+            else:
+                scale = new_item.scale() if new_item.scale() > 0 else 1.0
+                new_item.setTransformOriginPoint(rect.center())
+                new_item.setPos(target_scene_pos.x() - (rect.width() * scale) / 2.0, target_scene_pos.y() - (rect.height() * scale) / 2.0)
             self.scene.addItem(new_item)
+            if isinstance(new_item, HighlightItem) and pending_comment:
+                new_item.set_comment(pending_comment)
+            self.bring_to_front(new_item)
             
             # Immediately focus the new item
             self.scene.clearSelection()
             new_item.setSelected(True)
             self.show_floating_menu()
+            if isinstance(new_item, MovableTextItem):
+                self.refresh_search_if_active()
 
     def delete_selected(self):
         items_to_del = self.scene.selectedItems()
         if not items_to_del: return
         self.save_to_history()
+        deleted_text = False
         for item in items_to_del:
+            if isinstance(item, MovableTextItem):
+                deleted_text = True
             if isinstance(item, HighlightItem):
-                if item.comment_box: self.scene.removeItem(item.comment_box)
-                if item.comment_line: self.scene.removeItem(item.comment_line)
-            self.scene.removeItem(item)
+                self._safe_remove_scene_item(item.comment_box)
+                self._safe_remove_scene_item(item.comment_line)
+            self._safe_remove_scene_item(item)
         self.floating_menu.hide()
+        if deleted_text:
+            self.refresh_search_if_active()
 
     def on_selection_changed(self):
         if not hasattr(self, 'scene') or self.scene is None: return
@@ -2049,34 +2920,34 @@ Categories=Office;Graphics;
             items = self.scene.selectedItems()
         except (RuntimeError, AttributeError):
             return
-        if len(items) == 1:
-            if isinstance(items[0], MovableTextItem):
-                self.spin_spacing.blockSignals(True)
-                self.spin_spacing.setValue(items[0].letter_spacing)
-                self.spin_spacing.blockSignals(False)
-                
-                self.combo_font.blockSignals(True)
-                idx = self.combo_font.findText(items[0].font_family)
-                if idx >= 0:
-                    self.combo_font.setCurrentIndex(idx)
-                    self.combo_font.setFont(QFont(items[0].font_family, 11))
-                self.combo_font.blockSignals(False)
+        if len(items) == 1 and isinstance(items[0], MovableTextItem):
+            item = items[0]
+            self.spin_spacing.blockSignals(True)
+            self.spin_spacing.setValue(item.letter_spacing)
+            self.spin_spacing.blockSignals(False)
+            
+            self.combo_font.blockSignals(True)
+            idx = self.combo_font.findText(item.font_family)
+            if idx >= 0:
+                self.combo_font.setCurrentIndex(idx)
+                self.combo_font.setFont(QFont(item.font_family, 11))
+            self.combo_font.blockSignals(False)
 
-                self.btn_bold.blockSignals(True)
-                self.btn_bold.setChecked(getattr(items[0], 'font_bold', False))
-                self.btn_bold.blockSignals(False)
+            self.btn_bold.blockSignals(True)
+            self.btn_bold.setChecked(getattr(item, 'font_bold', False))
+            self.btn_bold.blockSignals(False)
 
-                self.btn_italic.blockSignals(True)
-                self.btn_italic.setChecked(getattr(items[0], 'font_italic', False))
-                self.btn_italic.blockSignals(False)
+            self.btn_italic.blockSignals(True)
+            self.btn_italic.setChecked(getattr(item, 'font_italic', False))
+            self.btn_italic.blockSignals(False)
 
-                self.btn_underline.blockSignals(True)
-                self.btn_underline.setChecked(getattr(items[0], 'font_underline', False))
-                self.btn_underline.blockSignals(False)
-            elif isinstance(items[0], MovablePixmapItem) and hasattr(items[0], 'border_width'):
-                self.spin_border.blockSignals(True)
-                self.spin_border.setValue(items[0].border_width)
-                self.spin_border.blockSignals(False)
+            self.btn_underline.blockSignals(True)
+            self.btn_underline.setChecked(getattr(item, 'font_underline', False))
+            self.btn_underline.blockSignals(False)
+
+            self.spin_rotation.blockSignals(True)
+            self.spin_rotation.setValue(item.rotation())
+            self.spin_rotation.blockSignals(False)
         else:
             self.btn_bold.blockSignals(True)
             self.btn_bold.setChecked(False)
@@ -2090,21 +2961,40 @@ Categories=Office;Graphics;
             self.btn_underline.setChecked(False)
             self.btn_underline.blockSignals(False)
 
+            if len(items) == 1 and isinstance(items[0], MovablePixmapItem):
+                item = items[0]
+                if hasattr(item, 'border_width'):
+                    self.spin_border.blockSignals(True)
+                    self.spin_border.setValue(item.border_width)
+                    self.spin_border.blockSignals(False)
+                self.spin_rotation.blockSignals(True)
+                self.spin_rotation.setValue(item.rotation())
+                self.spin_rotation.blockSignals(False)
+            else:
+                self.spin_rotation.blockSignals(True)
+                self.spin_rotation.setValue(0.0)
+                self.spin_rotation.blockSignals(False)
+
     def toggle_bold(self):
         checked = self.btn_bold.isChecked()
         if self.current_tool == "text" and self.ghost_item:
             font = self.ghost_item.font()
             font.setBold(checked)
             self.ghost_item.setFont(font)
-            
-        for item in self.scene.selectedItems():
-            if isinstance(item, MovableTextItem):
-                self.save_to_history()
+
+        targets = [item for item in self.scene.selectedItems() if isinstance(item, MovableTextItem)]
+        if targets:
+            self.save_to_history()
+            for item in targets:
+                old_tl = item.mapToScene(QPointF(0, 0))
                 item.font_bold = checked
                 font = item.font()
                 font.setBold(checked)
                 item.setFont(font)
                 item.setTransformOriginPoint(item.boundingRect().center())
+                item.setPos(item.pos() + (old_tl - item.mapToScene(QPointF(0, 0))))
+            self.show_floating_menu()
+            self.refresh_search_if_active()
 
     def toggle_italic(self):
         checked = self.btn_italic.isChecked()
@@ -2112,15 +3002,20 @@ Categories=Office;Graphics;
             font = self.ghost_item.font()
             font.setItalic(checked)
             self.ghost_item.setFont(font)
-            
-        for item in self.scene.selectedItems():
-            if isinstance(item, MovableTextItem):
-                self.save_to_history()
+
+        targets = [item for item in self.scene.selectedItems() if isinstance(item, MovableTextItem)]
+        if targets:
+            self.save_to_history()
+            for item in targets:
+                old_tl = item.mapToScene(QPointF(0, 0))
                 item.font_italic = checked
                 font = item.font()
                 font.setItalic(checked)
                 item.setFont(font)
                 item.setTransformOriginPoint(item.boundingRect().center())
+                item.setPos(item.pos() + (old_tl - item.mapToScene(QPointF(0, 0))))
+            self.show_floating_menu()
+            self.refresh_search_if_active()
 
     def toggle_underline(self):
         checked = self.btn_underline.isChecked()
@@ -2128,35 +3023,60 @@ Categories=Office;Graphics;
             font = self.ghost_item.font()
             font.setUnderline(checked)
             self.ghost_item.setFont(font)
-            
-        for item in self.scene.selectedItems():
-            if isinstance(item, MovableTextItem):
-                self.save_to_history()
+
+        targets = [item for item in self.scene.selectedItems() if isinstance(item, MovableTextItem)]
+        if targets:
+            self.save_to_history()
+            for item in targets:
+                old_tl = item.mapToScene(QPointF(0, 0))
                 item.font_underline = checked
                 font = item.font()
                 font.setUnderline(checked)
                 item.setFont(font)
                 item.setTransformOriginPoint(item.boundingRect().center())
+                item.setPos(item.pos() + (old_tl - item.mapToScene(QPointF(0, 0))))
+            self.show_floating_menu()
+            self.refresh_search_if_active()
 
     def update_border(self, val):
         self.shape_border_width = val
         if self.current_tool in ["check", "cross", "rect", "circle", "triangle", "line", "brush"] and self.ghost_item:
             current = self.current_tool
             self.set_tool(current)
-            
-        for item in self.scene.selectedItems():
-            if isinstance(item, MovablePixmapItem) and item.type_str in ["check", "cross", "rect", "circle", "triangle", "line", "brush"]:
-                self.save_to_history()
+
+        targets = [
+            item for item in self.scene.selectedItems()
+            if isinstance(item, MovablePixmapItem)
+            and item.type_str in ["check", "cross", "rect", "circle", "triangle", "line", "brush"]
+        ]
+        if targets:
+            self._save_history_coalesced("border")
+            for item in targets:
                 item.border_width = val
                 item.redraw()
+            self.show_floating_menu()
 
     def update_rotation(self, val):
-        for item in self.scene.selectedItems():
-            if isinstance(item, (MovablePixmapItem, MovableTextItem)):
-                self.save_to_history()
+        targets = [
+            item for item in self.scene.selectedItems()
+            if isinstance(item, (MovablePixmapItem, MovableTextItem))
+        ]
+        if targets:
+            self._save_history_coalesced("rotation")
+            rotated_text = False
+            for item in targets:
                 rect = item.boundingRect()
-                item.setTransformOriginPoint(rect.center())
+                center = rect.center()
+                old_center_scene = item.mapToScene(center)
+                item.setTransformOriginPoint(center)
                 item.setRotation(val)
+                new_center_scene = item.mapToScene(center)
+                item.setPos(item.pos() + (old_center_scene - new_center_scene))
+                if isinstance(item, MovableTextItem):
+                    rotated_text = True
+            self.show_floating_menu()
+            if rotated_text:
+                self.schedule_search_refresh_if_active()
 
     def update_font_family(self, family):
         self.combo_font.setFont(QFont(family, 11))
@@ -2164,15 +3084,20 @@ Categories=Office;Graphics;
             font = self.ghost_item.font()
             font.setFamily(family)
             self.ghost_item.setFont(font)
-            
-        for item in self.scene.selectedItems():
-            if isinstance(item, MovableTextItem):
-                self.save_to_history()
+
+        targets = [item for item in self.scene.selectedItems() if isinstance(item, MovableTextItem)]
+        if targets:
+            self.save_to_history()
+            for item in targets:
+                old_tl = item.mapToScene(QPointF(0, 0))
                 item.font_family = family
                 font = item.font()
                 font.setFamily(family)
                 item.setFont(font)
                 item.setTransformOriginPoint(item.boundingRect().center())
+                item.setPos(item.pos() + (old_tl - item.mapToScene(QPointF(0, 0))))
+            self.show_floating_menu()
+            self.refresh_search_if_active()
 
     def update_spacing(self, val):
         if self.current_tool == "text" and self.ghost_item:
@@ -2180,19 +3105,23 @@ Categories=Office;Graphics;
             font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, val)
             self.ghost_item.setFont(font)
             # Reposition ghost item (left-aligned for text)
-            scale = self.ghost_item.scale()
             pos = self.view.mapFromGlobal(QCursor.pos())
             scene_pos = self.view.mapToScene(pos)
             self.ghost_item.setPos(scene_pos.x(), scene_pos.y())
-            
-        for item in self.scene.selectedItems():
-            if isinstance(item, MovableTextItem):
-                self.save_to_history()
+
+        targets = [item for item in self.scene.selectedItems() if isinstance(item, MovableTextItem)]
+        if targets:
+            self._save_history_coalesced("spacing")
+            for item in targets:
+                old_tl = item.mapToScene(QPointF(0, 0))
                 item.letter_spacing = val
                 font = item.font()
                 font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, val)
                 item.setFont(font)
                 item.setTransformOriginPoint(item.boundingRect().center())
+                item.setPos(item.pos() + (old_tl - item.mapToScene(QPointF(0, 0))))
+            self.show_floating_menu()
+            self.schedule_search_refresh_if_active()
 
     def open_pdf_dialog(self):
         last_dir = self.settings.value("last_pdf_dir", QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation))
@@ -2200,28 +3129,112 @@ Categories=Office;Graphics;
         if file_path:
             self.open_pdf_file(file_path)
 
+    def _authenticate_pdf_doc(self, doc, title="Password Protected PDF"):
+        """Prompt for password if a PyMuPDF document is encrypted; return True if unlocked."""
+        if not getattr(doc, "needs_pass", False):
+            return True
+        prompt = "This PDF is password-protected. Please enter the password:"
+        while True:
+            pwd, ok = QInputDialog.getText(
+                self,
+                title,
+                prompt,
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok:
+                return False
+            try:
+                if doc.authenticate(pwd):
+                    return True
+            except Exception:
+                pass
+            prompt = "Incorrect password. Please try again:"
+
     def open_pdf_file(self, file_path):
-        if file_path:
-            self.settings.setValue("last_pdf_dir", os.path.dirname(file_path))
-            self.current_pdf_dir = os.path.dirname(file_path)
-            # Store the original filename (without extension) for save suggestions
-            self.original_filename = os.path.splitext(os.path.basename(file_path))[0]
-            
+        if not file_path:
+            return False
+
+        if not os.path.isfile(file_path):
+            logger.error(f"PDF file not found or not a regular file: {file_path}")
+            QMessageBox.critical(self, "Error", f"Could not open PDF file:\n{file_path}\n\nFile does not exist.")
+            return False
+
+        temp_doc = None
+        new_doc = None
+        try:
             with open(file_path, "rb") as f:
                 raw_bytes = f.read()
-                
+
             temp_doc = fitz.open("pdf", raw_bytes)
-            
-            if "original_pdf" in temp_doc.embfile_names() and "editor_state" in temp_doc.embfile_names():
-                self.original_pdf_bytes = temp_doc.embfile_get("original_pdf")
+            if temp_doc.needs_pass:
+                if not self._authenticate_pdf_doc(temp_doc, title="Unlock PDF"):
+                    temp_doc.close()
+                    return False
+
+            emb_names = temp_doc.embfile_names()
+            restored_state_json = None
+            if "original_pdf" in emb_names and "editor_state" in emb_names:
+                orig_bytes = temp_doc.embfile_get("original_pdf")
                 state_json = temp_doc.embfile_get("editor_state").decode("utf-8")
-                self.doc = fitz.open("pdf", self.original_pdf_bytes)
-                self.load_pdf()
-                self.restore_state(state_json)
+                # Validate embedded JSON before mutating live state
+                parsed_state = json.loads(state_json)
+                if not isinstance(parsed_state, dict):
+                    raise ValueError("Embedded editor_state is not a JSON object.")
+                new_doc = fitz.open("pdf", orig_bytes)
+                if new_doc.needs_pass and not self._authenticate_pdf_doc(new_doc, title="Unlock Embedded PDF"):
+                    new_doc.close()
+                    temp_doc.close()
+                    return False
+                temp_doc.close()
+                temp_doc = None
+                new_original_bytes = orig_bytes
+                restored_state_json = state_json
             else:
-                self.original_pdf_bytes = raw_bytes
-                self.doc = temp_doc
-                self.load_pdf()
+                new_doc = temp_doc
+                temp_doc = None
+                new_original_bytes = raw_bytes
+        except Exception as e:
+            logger.error(f"Failed to open PDF file '{file_path}': {e}", exc_info=True)
+            for d in (new_doc, temp_doc):
+                if d is not None:
+                    try:
+                        d.close()
+                    except Exception:
+                        pass
+            QMessageBox.critical(
+                self,
+                "Error Opening PDF",
+                f"Could not open PDF file:\n{file_path}\n\n{e}",
+            )
+            return False
+
+        # Commit validated document state cleanly (existing document remains untouched on any error above)
+        self._close_doc()
+        self.settings.setValue("last_pdf_dir", os.path.dirname(os.path.abspath(file_path)))
+        self.current_pdf_dir = os.path.dirname(os.path.abspath(file_path))
+        self.original_filename = os.path.splitext(os.path.basename(file_path))[0]
+        self.original_pdf_bytes = new_original_bytes
+        self.doc = new_doc
+        self.pages_modified = False
+        self._reset_history_for_new_document()
+
+        if restored_state_json is not None:
+            self.load_pdf(refresh_search=False)
+            self.restore_state(restored_state_json)
+        else:
+            self.load_pdf()
+        return True
+
+    def _reset_history_for_new_document(self):
+        self._history_coalesce_timer.stop()
+        self._history_coalesce_key = None
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self._pixmap_png_cache.clear()
+        self.z_highlight = 10.0
+        self.z_general = 100.0
+        self.z_comment = 1000.0
+        self.update_undo_redo_buttons()
 
     def _get_target_pdf_render_scale(self):
         """Compute native physical pixel scale for crisp PDF rendering at current zoom & display DPI."""
@@ -2230,6 +3243,34 @@ Categories=Office;Graphics;
         page_count = len(self.doc) if self.doc else 1
         max_scale = 2.0 if page_count > 30 else 3.0
         return max(0.35, min(max_scale, float(self.view_zoom) * dpr))
+
+    def _get_visible_page_indices(self, buffer_pages=2):
+        if not self.page_rects:
+            return []
+        vp_rect = self.view.viewport().rect()
+        if vp_rect.width() <= 0 or vp_rect.height() <= 0:
+            end_idx = min(len(self.page_rects) - 1, buffer_pages)
+            return list(range(0, end_idx + 1))
+        vis_rect = self.view.mapToScene(vp_rect).boundingRect()
+        top_y = vis_rect.top()
+        bot_y = vis_rect.bottom()
+        first = None
+        last = None
+        for rect in self.page_rects:
+            p_top = rect['start_y']
+            p_bot = p_top + rect['height']
+            if p_bot >= top_y and p_top <= bot_y:
+                p_num = rect['page_num']
+                if first is None:
+                    first = p_num
+                last = p_num
+        if first is None:
+            cur = self._get_current_page_index()
+            first = cur
+            last = cur
+        lo = max(0, first - buffer_pages)
+        hi = min(len(self.page_rects) - 1, last + buffer_pages)
+        return list(range(lo, hi + 1))
 
     def _render_page_pixmap(self, page, render_scale=None):
         """Render a PDF page natively at target screen resolution while preserving exact 150-DPI scene bounds."""
@@ -2253,7 +3294,7 @@ Categories=Office;Graphics;
         sy = base_h / max(1, pixmap.height())
         bg_item.setTransform(QTransform.fromScale(sx, sy))
 
-    def refresh_pdf_page_pixmaps(self, force_scale=None):
+    def refresh_pdf_page_pixmaps(self, force_scale=None, invalidate=False):
         """Re-render PDF page backgrounds in-place to match current zoom/DPI without disturbing annotations."""
         if not self.doc or not self.pdf_bg_items:
             return
@@ -2261,41 +3302,102 @@ Categories=Office;Graphics;
             return
 
         target_scale = force_scale if force_scale is not None else self._get_target_pdf_render_scale()
-        if (
-            force_scale is None
-            and self._rendered_pdf_scale is not None
-            and abs(target_scale - self._rendered_pdf_scale) / max(self._rendered_pdf_scale, 0.01) < 0.05
-        ):
+
+        if force_scale is not None:
+            # Explicit full-document scale override (e.g. print_pdf high-res upgrade/restore)
+            for page_num in range(len(self.doc)):
+                page = self.doc[page_num]
+                pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=target_scale)
+                self._apply_page_pixmap_to_item(self.pdf_bg_items[page_num], pixmap, base_w, base_h)
+                self._page_rendered_scales[page_num] = target_scale
+            self._hires_page_lru.clear()
+            self._rendered_pdf_scale = target_scale
             return
 
-        for page_num in range(len(self.doc)):
-            page = self.doc[page_num]
-            pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=target_scale)
-            self._apply_page_pixmap_to_item(self.pdf_bg_items[page_num], pixmap, base_w, base_h)
+        if invalidate:
+            self._page_rendered_scales.clear()
+            self._hires_page_lru.clear()
+
+        visible_pages = self._get_visible_page_indices(buffer_pages=2)
+        visible_set = set(visible_pages)
+
+        if invalidate:
+            # Refresh far off-screen pages with lightweight low-res placeholders
+            low_s = min(target_scale, self._lowres_placeholder_scale)
+            for page_num in range(len(self.doc)):
+                if page_num not in visible_set:
+                    page = self.doc[page_num]
+                    pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=low_s)
+                    self._apply_page_pixmap_to_item(self.pdf_bg_items[page_num], pixmap, base_w, base_h)
+                    self._page_rendered_scales[page_num] = low_s
+
+        for page_num in visible_pages:
+            cur_scale = self._page_rendered_scales.get(page_num)
+            if (
+                cur_scale is None
+                or abs(target_scale - cur_scale) / max(cur_scale, 0.01) >= 0.05
+            ):
+                page = self.doc[page_num]
+                pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=target_scale)
+                self._apply_page_pixmap_to_item(self.pdf_bg_items[page_num], pixmap, base_w, base_h)
+                self._page_rendered_scales[page_num] = target_scale
+            self._hires_page_lru[page_num] = self._page_rendered_scales[page_num]
+            self._hires_page_lru.move_to_end(page_num)
+
+        # Evict oldest off-screen high-res pages beyond LRU budget back to low-res placeholders
+        max_keep = max(self._max_hires_pages, len(visible_pages))
+        low_s = min(target_scale, self._lowres_placeholder_scale)
+        while len(self._hires_page_lru) > max_keep:
+            evict_page = None
+            for p_num in self._hires_page_lru:
+                if p_num not in visible_set:
+                    evict_page = p_num
+                    break
+            if evict_page is None:
+                break
+            self._hires_page_lru.pop(evict_page, None)
+            if 0 <= evict_page < len(self.doc) and self._page_rendered_scales.get(evict_page, 0.0) > low_s * 1.05:
+                page = self.doc[evict_page]
+                pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=low_s)
+                self._apply_page_pixmap_to_item(self.pdf_bg_items[evict_page], pixmap, base_w, base_h)
+                self._page_rendered_scales[evict_page] = low_s
+
         self._rendered_pdf_scale = target_scale
 
-    def load_pdf(self):
+    def load_pdf(self, refresh_search=True):
         if not self.doc: return
         self._zoom_rerender_timer.stop()
+        self._search_debounce_timer.stop()
+        self.cancel_active_tool()
         self.scene.clear()
         self.page_rects = []
         self.pdf_bg_items = []
+        self._page_rendered_scales.clear()
+        self._hires_page_lru.clear()
         self.search_highlight_items.clear()
         self.search_matches.clear()
         self.current_search_index = -1
+        self._search_truncated = False
         
         current_y = 0
         spacing = 20 # pixels between pages
         eff_scale = self._get_target_pdf_render_scale()
+        low_s = min(eff_scale, self._lowres_placeholder_scale)
+        total_pages = len(self.doc)
+        initial_hires_count = total_pages if total_pages <= self._max_hires_pages else min(total_pages, 5)
         
-        for page_num in range(len(self.doc)):
+        for page_num in range(total_pages):
             page = self.doc[page_num]
-            pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=eff_scale)
+            page_scale = eff_scale if page_num < initial_hires_count else low_s
+            pixmap, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=page_scale)
             
             bg_item = self.scene.addPixmap(pixmap)
             bg_item.setPos(0, current_y)
             self._apply_page_pixmap_to_item(bg_item, pixmap, base_w, base_h)
             self.pdf_bg_items.append(bg_item)
+            self._page_rendered_scales[page_num] = page_scale
+            if page_num < initial_hires_count:
+                self._hires_page_lru[page_num] = page_scale
             
             self.page_rects.append({
                 'page_num': page_num,
@@ -2309,9 +3411,9 @@ Categories=Office;Graphics;
         self.scene.setSceneRect(self.scene.itemsBoundingRect())
         self.on_scroll_changed()
 
-        if hasattr(self, 'search_input') and self.search_input.text().strip():
+        if refresh_search and hasattr(self, 'search_input') and self.search_input.text().strip():
             self.perform_search()
-        else:
+        elif not (hasattr(self, 'search_input') and self.search_input.text().strip()):
             if hasattr(self, 'lbl_search_count'):
                 self.lbl_search_count.setText("0 / 0")
                 self.lbl_search_count.setStyleSheet("color: #888888; font-weight: bold; margin-left: 4px; margin-right: 4px;")
@@ -2321,15 +3423,13 @@ Categories=Office;Graphics;
                 self.btn_search_next.setEnabled(False)
 
     def set_tool(self, tool_name):
+        self.cancel_active_tool()
+        self.scene.clearSelection()
         self.current_tool = tool_name
         if tool_name == "brush":
             self.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
         else:
             self.view.viewport().setCursor(Qt.CursorShape.BlankCursor)
-        
-        if self.ghost_item:
-            self.scene.removeItem(self.ghost_item)
-            self.ghost_item = None
             
         bw = self.shape_border_width
         
@@ -2341,6 +3441,7 @@ Categories=Office;Graphics;
             font.setItalic(self.btn_italic.isChecked())
             font.setUnderline(self.btn_underline.isChecked())
             self.ghost_item.setFont(font)
+            self.ghost_item.document().setDocumentMargin(0)
             self.ghost_item.setDefaultTextColor(Qt.GlobalColor.black)
         elif tool_name == "check":
             pixmap = QPixmap(30, 30)
@@ -2403,6 +3504,10 @@ Categories=Office;Graphics;
             self.ghost_item.setFont(font)
         elif tool_name == "signature":
             pixmap = QPixmap(self.signature_path)
+            if pixmap.isNull() or pixmap.width() <= 0 or pixmap.height() <= 0:
+                self.cancel_active_tool()
+                QMessageBox.warning(self, "Error", "Failed to load signature image. Please set a valid signature first.")
+                return
             if pixmap.width() > 200:
                 pixmap = pixmap.scaledToWidth(200, Qt.TransformationMode.SmoothTransformation)
             self.ghost_item = QGraphicsPixmapItem(pixmap)
@@ -2420,6 +3525,7 @@ Categories=Office;Graphics;
                 self.ghost_item.setPos(scene_pos.x(), scene_pos.y())
             else:
                 self.ghost_item.setPos(scene_pos.x() - (rect.width()*scale) / 2, scene_pos.y() - (rect.height()*scale) / 2)
+        self.view.setFocus()
 
     def apply_tool(self, pos):
         tool = self.current_tool
@@ -2545,8 +3651,11 @@ Categories=Office;Graphics;
         elif tool == "image":
             file_path, _ = QFileDialog.getOpenFileName(self, "Open Image", "", "Images (*.png *.jpg *.jpeg *.bmp)")
             if file_path:
-                self.save_to_history()
                 pixmap = QPixmap(file_path)
+                if pixmap.isNull() or pixmap.width() <= 0 or pixmap.height() <= 0:
+                    QMessageBox.warning(self, "Error", "Failed to load the selected image file.")
+                    return
+                self.save_to_history()
                 if pixmap.width() > 300:
                     pixmap = pixmap.scaledToWidth(300, Qt.TransformationMode.SmoothTransformation)
                 item = MovablePixmapItem(pixmap, img_path=file_path, item_type="image")
@@ -2556,8 +3665,11 @@ Categories=Office;Graphics;
                 self.scene.addItem(item)
                 added_item = item
         elif tool == "signature":
-            self.save_to_history()
             pixmap = QPixmap(self.signature_path)
+            if pixmap.isNull() or pixmap.width() <= 0 or pixmap.height() <= 0:
+                QMessageBox.warning(self, "Error", "Failed to load signature image. Please set a valid signature first.")
+                return
+            self.save_to_history()
             if pixmap.width() > 200:
                 pixmap = pixmap.scaledToWidth(200, Qt.TransformationMode.SmoothTransformation)
             item = MovablePixmapItem(pixmap, img_path=self.signature_path, item_type="signature")
@@ -2571,6 +3683,8 @@ Categories=Office;Graphics;
             self.scene.clearSelection()
             added_item.setSelected(True)
             self.bring_to_front(added_item)
+            if isinstance(added_item, MovableTextItem):
+                self.refresh_search_if_active()
 
     def add_text(self):
         if not self.doc: return
@@ -2610,11 +3724,14 @@ Categories=Office;Graphics;
         self.current_drawing_path = QGraphicsPathItem()
         pen = QPen(self.mark_color, self.shape_border_width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         self.current_drawing_path.setPen(pen)
+        self.current_drawing_path.setZValue(10000.0)
         self.scene.addItem(self.current_drawing_path)
         path = QPainterPath(pos)
         self.current_drawing_path.setPath(path)
 
     def continue_drawing(self, pos):
+        if not self.current_drawing_path:
+            return
         self.current_drawing_points.append(pos)
         path = self.current_drawing_path.path()
         path.lineTo(pos)
@@ -2625,7 +3742,7 @@ Categories=Office;Graphics;
         if not self.current_drawing_path: return
         
         path = self.current_drawing_path.path()
-        self.scene.removeItem(self.current_drawing_path)
+        self._safe_remove_scene_item(self.current_drawing_path)
         self.current_drawing_path = None
         
         if len(self.current_drawing_points) < 2:
@@ -2635,8 +3752,8 @@ Categories=Office;Graphics;
         bw = self.shape_border_width
         pad = bw + 2
         
-        w = int(rect.width() + pad*2) if rect.width() > 0 else 60
-        h = int(rect.height() + pad*2) if rect.height() > 0 else 60
+        w = max(1, int(math.ceil(rect.width() + pad * 2)))
+        h = max(1, int(math.ceil(rect.height() + pad * 2)))
         
         pixmap = QPixmap(w, h)
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -2744,7 +3861,7 @@ Categories=Office;Graphics;
         color = QColorDialog.getColor(self.mark_color, self, "Select Mark Color")
         if color.isValid():
             self.mark_color = color
-            if self.ghost_item and self.current_tool in ["check", "cross", "rect", "circle", "triangle"]:
+            if self.ghost_item and self.current_tool in ["check", "cross", "rect", "circle", "triangle", "line"]:
                 current = self.current_tool
                 self.set_tool(current)
 
@@ -2774,21 +3891,45 @@ Categories=Office;Graphics;
 
     def on_scroll_changed(self):
         self.update_page_info()
+        if hasattr(self, 'floating_menu'):
+            self.show_floating_menu()
+        if self.doc and self.pdf_bg_items and len(self.doc) > self._max_hires_pages:
+            self._zoom_rerender_timer.start(80)
+
+    def _get_page_for_y_nearest(self, y_pos):
+        if not self.page_rects:
+            return None
+        for rect in self.page_rects:
+            if rect['start_y'] <= y_pos <= (rect['start_y'] + rect['height']):
+                return rect
+        if y_pos < self.page_rects[0]['start_y']:
+            return self.page_rects[0]
+        if y_pos > self.page_rects[-1]['start_y'] + self.page_rects[-1]['height']:
+            return self.page_rects[-1]
+        best = self.page_rects[0]
+        best_dist = float('inf')
+        for rect in self.page_rects:
+            mid = rect['start_y'] + rect['height'] / 2.0
+            dist = abs(y_pos - mid)
+            if dist < best_dist:
+                best_dist = dist
+                best = rect
+        return best
+
+    def _get_current_page_index(self):
+        if not self.page_rects:
+            return 0
+        view_center = self.view.viewport().rect().center()
+        scene_y = self.view.mapToScene(view_center).y()
+        rect = self._get_page_for_y_nearest(scene_y)
+        return rect['page_num'] if rect is not None else 0
 
     def update_page_info(self):
         if not self.doc or not self.page_rects:
             self.lbl_page_info.setText(" Page: - / - ")
             return
         
-        view_center = self.view.viewport().rect().center()
-        scene_y = self.view.mapToScene(view_center).y()
-        
-        current_page = 1
-        for rect in self.page_rects:
-            if rect['start_y'] <= scene_y <= (rect['start_y'] + rect['height']):
-                current_page = rect['page_num'] + 1
-                break
-                
+        current_page = self._get_current_page_index() + 1
         total_pages = len(self.doc)
         self.lbl_page_info.setText(f" Page: {current_page} / {total_pages} ")
 
@@ -2808,50 +3949,71 @@ Categories=Office;Graphics;
         
         self.update_page_info()
 
+    @staticmethod
+    def _page_scene_height(page):
+        """Return exact integer 150-DPI scene height matching _render_page_pixmap."""
+        return max(1, (page.rect * fitz.Matrix(PDF_ZOOM, PDF_ZOOM)).irect.height)
+
+    def _collect_item_center_ys(self):
+        """Collect visual scene center Y for every serialized item in exact get_state() order."""
+        centers = []
+        for item in self.scene.items():
+            if item in self.pdf_bg_items:
+                continue
+            if item == self.ghost_item:
+                continue
+            if item == self.highlight_preview_item:
+                continue
+            if isinstance(item, SearchHighlightItem):
+                continue
+            if isinstance(item, (HighlightItem, MovableTextItem, MovablePixmapItem)):
+                centers.append(item.sceneBoundingRect().center().y())
+        return centers
+
     def delete_current_page(self):
         if not self.doc or len(self.doc) <= 1:
             QMessageBox.warning(self, "Warning", "Cannot delete the only page in the document.")
             return
             
-        view_center = self.view.viewport().rect().center()
-        scene_y = self.view.mapToScene(view_center).y()
-        
-        page_to_delete = 0
-        for rect in self.page_rects:
-            if rect['start_y'] <= scene_y <= (rect['start_y'] + rect['height']):
-                page_to_delete = rect['page_num']
-                break
+        page_to_delete = self._get_current_page_index()
                 
         reply = QMessageBox.question(self, "Delete Page", f"Are you sure you want to delete page {page_to_delete + 1}?", 
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
             self.save_to_history()
-            # We need to save the current state, but we MUST modify the y positions of items
             state_json = self.get_state()
+            item_centers = self._collect_item_center_ys()
             state = json.loads(state_json)
             
             deleted_rect = self.page_rects[page_to_delete]
             height_to_shift = deleted_rect['height'] + 20 # 20 is the spacing
             
             new_items = []
-            for item in state.get('items', []):
-                y = item['y']
-                if y < deleted_rect['start_y']:
+            items_list = state.get('items', [])
+            for idx, item in enumerate(items_list):
+                center_y = item_centers[idx] if idx < len(item_centers) else item['y']
+                page_match = self._get_page_for_y_nearest(center_y)
+                item_page = page_match['page_num'] if page_match is not None else page_to_delete
+                if item_page < page_to_delete:
                     new_items.append(item)
-                elif y > (deleted_rect['start_y'] + deleted_rect['height']):
-                    item['y'] = y - height_to_shift
+                elif item_page > page_to_delete:
+                    item['y'] = item['y'] - height_to_shift
                     new_items.append(item)
-                # items inside the deleted page are dropped
+                # items belonging to deleted page are dropped
 
             state['items'] = new_items
             modified_state_json = json.dumps(state)
 
-            temp_doc = fitz.open("pdf", self.original_pdf_bytes)
-            temp_doc.delete_page(page_to_delete)
-            self.original_pdf_bytes = temp_doc.tobytes()
+            with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+                temp_doc.delete_page(page_to_delete)
+                new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
+
+            self._close_doc()
+            self.original_pdf_bytes = new_bytes
             self.doc = fitz.open("pdf", self.original_pdf_bytes)
+            self.pages_modified = True
             
-            self.load_pdf()
+            self.load_pdf(refresh_search=False)
             self.restore_state(modified_state_json)
             self.on_scroll_changed()
 
@@ -2861,50 +4023,56 @@ Categories=Office;Graphics;
         last_dir = self.settings.value("last_pdf_dir", QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation))
         file_path, _ = QFileDialog.getOpenFileName(self, "Select PDF to Insert", last_dir, "PDF Files (*.pdf)")
         if not file_path: return
-        
-        self.settings.setValue("last_pdf_dir", os.path.dirname(file_path))
             
         total_pages = len(self.doc)
         insert_after, ok = QInputDialog.getInt(self, "Insert PDF", "Insert after page number (0 for beginning):", total_pages, 0, total_pages)
         
         if ok:
-            self.save_to_history()
             insert_idx = insert_after
-            
-            with open(file_path, "rb") as f:
-                insert_bytes = f.read()
-            insert_doc = fitz.open("pdf", insert_bytes)
-            num_inserted_pages = len(insert_doc)
-            
-            # Save state
+            try:
+                with open(file_path, "rb") as f:
+                    insert_bytes = f.read()
+                with fitz.open("pdf", insert_bytes) as insert_doc:
+                    if insert_doc.needs_pass and not self._authenticate_pdf_doc(insert_doc, title="Unlock Inserted PDF"):
+                        return
+                    num_inserted_pages = len(insert_doc)
+                    if num_inserted_pages <= 0:
+                        QMessageBox.warning(self, "Warning", "The selected PDF has no pages to insert.")
+                        return
+                    height_to_shift = sum(
+                        self._page_scene_height(insert_doc[i]) + 20
+                        for i in range(num_inserted_pages)
+                    )
+                    with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+                        temp_doc.insert_pdf(insert_doc, start_at=insert_idx)
+                        new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
+            except Exception as e:
+                logger.error(f"Failed to insert PDF '{file_path}': {e}", exc_info=True)
+                QMessageBox.critical(self, "Error Inserting PDF", f"Could not insert PDF file:\n{file_path}\n\n{e}")
+                return
+
+            self.settings.setValue("last_pdf_dir", os.path.dirname(os.path.abspath(file_path)))
+            self.save_to_history()
+
+            # Save state and shift items belonging to pages at or after insert_idx
             state_json = self.get_state()
+            item_centers = self._collect_item_center_ys()
             state = json.loads(state_json)
             
-            temp_doc = fitz.open("pdf", self.original_pdf_bytes)
-            
-            temp_doc.insert_pdf(insert_doc, start_at=insert_idx)
-            
-            # Shift items down
-            shift_y = 0
-            if insert_idx < len(self.page_rects):
-                shift_y = self.page_rects[insert_idx]['start_y']
-            else:
-                shift_y = float('inf') # Nothing to shift
-                
-            height_to_shift = 0
-            for i in range(num_inserted_pages):
-                height_to_shift += insert_doc[i].rect.height * PDF_ZOOM + 20
-            
-            for item in state.get('items', []):
-                if item['y'] >= shift_y:
+            for idx, item in enumerate(state.get('items', [])):
+                center_y = item_centers[idx] if idx < len(item_centers) else item['y']
+                page_match = self._get_page_for_y_nearest(center_y)
+                if page_match is not None and page_match['page_num'] >= insert_idx:
                     item['y'] += height_to_shift
                     
             modified_state_json = json.dumps(state)
             
-            self.original_pdf_bytes = temp_doc.tobytes()
+            self._close_doc()
+            self.original_pdf_bytes = new_bytes
             self.doc = fitz.open("pdf", self.original_pdf_bytes)
+            self.pages_modified = True
             
-            self.load_pdf()
+            self.load_pdf(refresh_search=False)
             self.restore_state(modified_state_json)
             self.on_scroll_changed()
 
@@ -2912,14 +4080,7 @@ Categories=Office;Graphics;
         if not self.doc: return
         
         total_pages = len(self.doc)
-        view_center = self.view.viewport().rect().center()
-        scene_y = self.view.mapToScene(view_center).y()
-        
-        current_page = 0
-        for rect in self.page_rects:
-            if rect['start_y'] <= scene_y <= (rect['start_y'] + rect['height']):
-                current_page = rect['page_num']
-                break
+        current_page = self._get_current_page_index()
                 
         insert_after, ok = QInputDialog.getInt(self, "Add Blank Page", "Insert after page number (0 for beginning):", current_page + 1, 0, total_pages)
         
@@ -2929,38 +4090,35 @@ Categories=Office;Graphics;
             
             # Save state
             state_json = self.get_state()
+            item_centers = self._collect_item_center_ys()
             state = json.loads(state_json)
             
-            temp_doc = fitz.open("pdf", self.original_pdf_bytes)
+            with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+                # determine width and height from the previous page, or first page
+                ref_page_idx = insert_idx - 1 if insert_idx > 0 else 0
+                if ref_page_idx < len(temp_doc):
+                    w, h = temp_doc[ref_page_idx].rect.width, temp_doc[ref_page_idx].rect.height
+                else:
+                    w, h = 595.0, 842.0 # A4
+                    
+                new_page = temp_doc.new_page(pno=insert_idx, width=w, height=h)
+                height_to_shift = self._page_scene_height(new_page) + 20
+                new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
             
-            # determine width and height from the previous page, or first page
-            ref_page_idx = insert_idx - 1 if insert_idx > 0 else 0
-            if ref_page_idx < len(temp_doc):
-                w, h = temp_doc[ref_page_idx].rect.width, temp_doc[ref_page_idx].rect.height
-            else:
-                w, h = 595.0, 842.0 # A4
-                
-            temp_doc.new_page(pno=insert_idx, width=w, height=h)
-            
-            # Shift items down
-            shift_y = 0
-            if insert_idx < len(self.page_rects):
-                shift_y = self.page_rects[insert_idx]['start_y']
-            else:
-                shift_y = float('inf') # Nothing to shift
-                
-            height_to_shift = (h * PDF_ZOOM) + 20
-            
-            for item in state.get('items', []):
-                if item['y'] >= shift_y:
+            for idx, item in enumerate(state.get('items', [])):
+                center_y = item_centers[idx] if idx < len(item_centers) else item['y']
+                page_match = self._get_page_for_y_nearest(center_y)
+                if page_match is not None and page_match['page_num'] >= insert_idx:
                     item['y'] += height_to_shift
                     
             modified_state_json = json.dumps(state)
             
-            self.original_pdf_bytes = temp_doc.tobytes()
+            self._close_doc()
+            self.original_pdf_bytes = new_bytes
             self.doc = fitz.open("pdf", self.original_pdf_bytes)
+            self.pages_modified = True
             
-            self.load_pdf()
+            self.load_pdf(refresh_search=False)
             self.restore_state(modified_state_json)
             self.on_scroll_changed()
 
@@ -3042,20 +4200,38 @@ Categories=Office;Graphics;
                         data["pixmap_h"] = pm.height()
                 
                 if item.type_str in ["image", "signature"]:
-                    img = item.pixmap().toImage()
-                    ba = QByteArray()
-                    buf = QBuffer(ba)
-                    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-                    img.save(buf, "PNG")
-                    data["b64_png"] = base64.b64encode(ba.data()).decode("utf-8")
+                    pm = item.pixmap()
+                    ck = pm.cacheKey()
+                    cached_b64 = self._pixmap_png_cache.get(ck)
+                    if cached_b64 is not None:
+                        self._pixmap_png_cache.move_to_end(ck)
+                        data["b64_png"] = cached_b64
+                    else:
+                        img = pm.toImage()
+                        ba = QByteArray()
+                        buf = QBuffer(ba)
+                        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                        img.save(buf, "PNG")
+                        b64_png = base64.b64encode(ba.data()).decode("utf-8")
+                        self._pixmap_png_cache[ck] = b64_png
+                        if len(self._pixmap_png_cache) > 256:
+                            self._pixmap_png_cache.popitem(last=False)
+                        data["b64_png"] = b64_png
                 
                 items_data.append(data)
         return json.dumps({"items": items_data})
 
-    def restore_state(self, json_str):
+    def restore_state(self, json_str, *, raise_on_error=False):
         try:
             data = json.loads(json_str)
-            for item_data in data.get("items", []):
+            if not isinstance(data, dict):
+                raise ValueError("Editor state payload must be a JSON object.")
+            items = data.get("items", [])
+            if not isinstance(items, list):
+                raise ValueError("Editor state 'items' field must be a list.")
+            for item_data in items:
+                if not isinstance(item_data, dict):
+                    raise ValueError("Editor state item entry must be a JSON object.")
                 t = item_data["type"]
                 x = item_data["x"]
                 y = item_data["y"]
@@ -3165,8 +4341,13 @@ Categories=Office;Graphics;
                         item.setZValue(item_data.get("z", self.z_general))
                         if item_data.get("z", 0) > self.z_general: self.z_general = item_data["z"]
                         self.scene.addItem(item)
-        except Exception as e:
+            self.refresh_search_if_active()
+            return True
+        except Exception:
             logger.error("Failed to restore state", exc_info=True)
+            if raise_on_error:
+                raise
+            return False
 
     def edit_pdf(self):
         if not self.doc: return
@@ -3180,120 +4361,175 @@ Categories=Office;Graphics;
             return
 
         self.save_to_history()
-        temp_doc = fitz.open("pdf", self.original_pdf_bytes)
-        
-        for page_num in range(len(temp_doc)):
-            page = temp_doc[page_num]
-            rect_info = self.page_rects[page_num]
-            start_y = rect_info['start_y']
-            
-            # Extract texts
-            text_data = page.get_text("dict")
-            for block in text_data.get("blocks", []):
-                if block.get("type") == 0:  # Text block
-                    for line in block.get("lines", []):
-                        for span in line.get("spans", []):
-                            text = span.get("text", "").strip()
-                            if not text: continue
-                            
-                            bbox = span["bbox"] # (x0, y0, x1, y1)
-                            font_size = span["size"]
-                            color_int = span["color"]
-                            
-                            b = color_int & 255
-                            g = (color_int >> 8) & 255
-                            r = (color_int >> 16) & 255
-                            
-                            page.add_redact_annot(bbox, cross_out=False)
-                            
-                            item = MovableTextItem(text, font_size=font_size)
-                            item.setDefaultTextColor(QColor(r, g, b))
-                            
-                            scene_x = bbox[0] * PDF_ZOOM
-                            scene_y = start_y + bbox[1] * PDF_ZOOM
-                            item.setPos(scene_x, scene_y)
-                            
-                            item.setScale(PDF_ZOOM / (96.0 / 72.0))
-                            self.scene.addItem(item)
-            
-            # Extract images
-            for img_info in page.get_images(full=True):
-                xref = img_info[0]
-                base_image = temp_doc.extract_image(xref)
-                if base_image:
-                    image_bytes = base_image["image"]
-                    rects = page.get_image_rects(xref)
-                    if rects:
-                        bbox = rects[0]
-                        page.add_redact_annot(bbox, cross_out=False)
-                        
-                        ba = QByteArray(image_bytes)
-                        qimg = QImage()
-                        qimg.loadFromData(ba)
-                        pixmap = QPixmap.fromImage(qimg)
-                        item = MovablePixmapItem(pixmap, item_type="image")
-                        
-                        scene_x = bbox[0] * PDF_ZOOM
-                        scene_y = start_y + bbox[1] * PDF_ZOOM
-                        item.setPos(scene_x, scene_y)
-                        
-                        scale_x = (bbox[2] - bbox[0]) * PDF_ZOOM / pixmap.width()
-                        scale_y = (bbox[3] - bbox[1]) * PDF_ZOOM / pixmap.height()
-                        item.setScale(max(scale_x, scale_y))
-                        self.scene.addItem(item)
-            
-            # Apply redactions for text and images first so they aren't captured in the vector graphic pixmaps
-            page.apply_redactions(images=2)
-            
-            # Extract vector graphics (paths)
-            drawings = page.get_drawings()
-            if drawings:
-                valid_rects = []
-                page_area = page.rect.get_area()
-                for d in drawings:
-                    r = d["rect"]
-                    if r.get_area() < page_area * 0.5:
-                        valid_rects.append(r)
-                
-                merged = True
-                while merged:
-                    merged = False
-                    new_rects = []
-                    while valid_rects:
-                        r1 = valid_rects.pop(0)
-                        merged_r1 = False
-                        for i, r2 in enumerate(new_rects):
-                            r2_exp = fitz.Rect(r2.x0 - 2, r2.y0 - 2, r2.x1 + 2, r2.y1 + 2)
-                            if r1.intersects(r2_exp):
-                                new_rects[i] = r2 | r1
-                                merged_r1 = True
-                                merged = True
-                                break
-                        if not merged_r1:
-                            new_rects.append(r1)
-                    valid_rects = new_rects
+        dpi_y = float(self.logicalDpiY()) if hasattr(self, "logicalDpiY") and self.logicalDpiY() > 0 else 96.0
+        text_scale_factor = PDF_ZOOM / (dpi_y / 72.0)
 
-                mat = fitz.Matrix(PDF_ZOOM, PDF_ZOOM)
-                for bbox in valid_rects:
-                    pix = page.get_pixmap(matrix=mat, clip=bbox, alpha=True, annots=False)
-                    if pix.width > 0 and pix.height > 0:
-                        img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGBA8888 if pix.alpha else QImage.Format.Format_RGB888)
-                        pixmap = QPixmap.fromImage(img)
-                        item = MovablePixmapItem(pixmap, item_type="image")
-                        
-                        scene_x = bbox.x0 * PDF_ZOOM
-                        scene_y = start_y + bbox.y0 * PDF_ZOOM
-                        item.setPos(scene_x, scene_y)
-                        item.setScale(1.0)
-                        self.scene.addItem(item)
-                        
-                        page.add_redact_annot(bbox, cross_out=False)
+        with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+            for page_num in range(len(temp_doc)):
+                if page_num >= len(self.page_rects):
+                    continue
+                page = temp_doc[page_num]
+                rect_info = self.page_rects[page_num]
+                start_y = rect_info['start_y']
+                page_rot = page.rotation % 360
+                rot_mat = page.rotation_matrix if page_rot != 0 else None
                 
-            page.apply_redactions(images=2)
+                # Extract texts
+                text_data = page.get_text("dict")
+                for block in text_data.get("blocks", []):
+                    if block.get("type") == 0:  # Text block
+                        for line in block.get("lines", []):
+                            for span in line.get("spans", []):
+                                text = span.get("text", "").strip()
+                                if not text: continue
+                                
+                                raw_bbox = fitz.Rect(span["bbox"])
+                                vis_bbox = raw_bbox * rot_mat if rot_mat is not None else raw_bbox
+                                font_size = span["size"]
+                                color_int = span["color"]
+                                
+                                b = color_int & 255
+                                g = (color_int >> 8) & 255
+                                r = (color_int >> 16) & 255
+                                
+                                page.add_redact_annot(raw_bbox, cross_out=False, fill=None)
+                                
+                                item = MovableTextItem(text, font_size=font_size)
+                                item.setDefaultTextColor(QColor(r, g, b))
+                                
+                                scene_x = vis_bbox.x0 * PDF_ZOOM
+                                scene_y = start_y + vis_bbox.y0 * PDF_ZOOM
+                                item.setPos(scene_x, scene_y)
+                                
+                                item.setScale(text_scale_factor)
+                                self.z_general += 0.01
+                                item.setZValue(self.z_general)
+                                self.scene.addItem(item)
+                
+                # Extract images (handle all placements of each xref + fallback via fitz.Pixmap)
+                seen_xrefs = set()
+                for img_info in page.get_images(full=True):
+                    xref = img_info[0]
+                    if xref in seen_xrefs:
+                        continue
+                    seen_xrefs.add(xref)
+                    rects = page.get_image_rects(xref)
+                    if not rects:
+                        continue
+
+                    qimg = QImage()
+                    loaded = False
+                    try:
+                        base_image = temp_doc.extract_image(xref)
+                    except Exception:
+                        base_image = None
+                    if base_image and base_image.get("image"):
+                        ba = QByteArray(base_image["image"])
+                        loaded = qimg.loadFromData(ba)
+
+                    if not loaded or qimg.isNull():
+                        try:
+                            fitz_pix = fitz.Pixmap(temp_doc, xref)
+                            if fitz_pix.n - fitz_pix.alpha not in (3,) or fitz_pix.colorspace is None or fitz_pix.colorspace.n != 3:
+                                fitz_pix = fitz.Pixmap(fitz.csRGB, fitz_pix)
+                            fmt = QImage.Format.Format_RGBA8888 if fitz_pix.alpha else QImage.Format.Format_RGB888
+                            qimg = QImage(fitz_pix.samples, fitz_pix.width, fitz_pix.height, fitz_pix.stride, fmt).copy()
+                        except Exception as img_err:
+                            logger.warning(f"Skipping unsupported PDF image xref {xref}: {img_err}")
+                            continue
+
+                    base_pixmap = QPixmap.fromImage(qimg)
+                    if base_pixmap.isNull() or base_pixmap.width() <= 0 or base_pixmap.height() <= 0:
+                        continue
+                    if page_rot != 0:
+                        base_pixmap = base_pixmap.transformed(
+                            QTransform().rotate(page_rot),
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                        if base_pixmap.isNull() or base_pixmap.width() <= 0 or base_pixmap.height() <= 0:
+                            continue
+
+                    for raw_bbox in rects:
+                        raw_rect = fitz.Rect(raw_bbox)
+                        vis_bbox = raw_rect * rot_mat if rot_mat is not None else raw_rect
+                        if vis_bbox.width <= 0 or vis_bbox.height <= 0:
+                            continue
+                        page.add_redact_annot(raw_rect, cross_out=False, fill=None)
+                        item = MovablePixmapItem(QPixmap(base_pixmap), item_type="image")
+                        
+                        scene_x = vis_bbox.x0 * PDF_ZOOM
+                        scene_y = start_y + vis_bbox.y0 * PDF_ZOOM
+                        item.setPos(scene_x, scene_y)
+                        
+                        scale_x = vis_bbox.width * PDF_ZOOM / base_pixmap.width()
+                        scale_y = vis_bbox.height * PDF_ZOOM / base_pixmap.height()
+                        item.setScaleXY(scale_x, scale_y)
+                        self.z_general += 0.01
+                        item.setZValue(self.z_general)
+                        self.scene.addItem(item)
+                
+                # Apply redactions for text and images first so they aren't captured in the vector graphic pixmaps
+                page.apply_redactions(images=2)
+                
+                # Extract vector graphics (paths)
+                drawings = page.get_drawings()
+                if drawings:
+                    valid_rects = []
+                    page_area = page.rect.get_area()
+                    for d in drawings:
+                        r = fitz.Rect(d["rect"])
+                        if not r.is_empty and r.get_area() < page_area * 0.5:
+                            valid_rects.append(r)
+                    
+                    merged = True
+                    while merged:
+                        merged = False
+                        new_rects = []
+                        while valid_rects:
+                            r1 = valid_rects.pop(0)
+                            merged_r1 = False
+                            for i, r2 in enumerate(new_rects):
+                                r2_exp = fitz.Rect(r2.x0 - 2, r2.y0 - 2, r2.x1 + 2, r2.y1 + 2)
+                                if r1.intersects(r2_exp):
+                                    new_rects[i] = r2 | r1
+                                    merged_r1 = True
+                                    merged = True
+                                    break
+                            if not merged_r1:
+                                new_rects.append(r1)
+                        valid_rects = new_rects
+
+                    mat = fitz.Matrix(PDF_ZOOM, PDF_ZOOM)
+                    for raw_bbox in valid_rects:
+                        vis_bbox = raw_bbox * rot_mat if rot_mat is not None else raw_bbox
+                        clip_rect = vis_bbox & page.rect
+                        if clip_rect.is_empty or clip_rect.width <= 0 or clip_rect.height <= 0:
+                            continue
+                        pix = page.get_pixmap(matrix=mat, clip=clip_rect, alpha=True, annots=False)
+                        if pix.width > 0 and pix.height > 0:
+                            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGBA8888 if pix.alpha else QImage.Format.Format_RGB888).copy()
+                            pixmap = QPixmap.fromImage(img)
+                            item = MovablePixmapItem(pixmap, item_type="image")
+                            
+                            scene_x = clip_rect.x0 * PDF_ZOOM
+                            scene_y = start_y + clip_rect.y0 * PDF_ZOOM
+                            item.setPos(scene_x, scene_y)
+                            item.setScale(1.0)
+                            self.z_general += 0.01
+                            item.setZValue(self.z_general)
+                            self.scene.addItem(item)
+                            
+                            page.add_redact_annot(raw_bbox, cross_out=False, fill=None)
+                    
+                page.apply_redactions(images=2)
+            new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
         
-        self.original_pdf_bytes = temp_doc.tobytes()
+        self._close_doc()
+        self.original_pdf_bytes = new_bytes
         self.doc = fitz.open("pdf", self.original_pdf_bytes)
-        self.refresh_pdf_page_pixmaps(force_scale=self._get_target_pdf_render_scale())
+        self.pages_modified = True
+        self.refresh_pdf_page_pixmaps(invalidate=True)
+        self.refresh_search_if_active()
 
     def _build_save_filename(self):
         """Build a suggested filename with suffixes based on modifications."""
@@ -3301,22 +4537,25 @@ Categories=Office;Graphics;
         if not base:
             return ""
         
-        # Clean up any previously appended editor suffixes from the base name
-        if base.endswith("_MS"):
+        # Clean up any previously appended editor suffixes without emptying the stem (e.g. '_M.pdf')
+        if base.endswith("_MS") and len(base) > 3:
             base = base[:-3]
-        elif base.endswith("_M"):
+        elif base.endswith("_M") and len(base) > 2:
             base = base[:-2]
         
         if self.add_date_to_filename:
-            # Check if base already starts with a date pattern (e.g. dd_mm_yyyy, dd-mm-yy, etc.)
-            # Match 2-part or 3-part dates at the start with day/month/year or day/month
-            has_date = re.match(r'^\d{1,2}[_.\-/]\d{1,2}(?:[_.\-/]\d{2,4})?', base) is not None
+            # Match valid ISO-8601 (YYYY-MM-DD) or DD-MM-YYYY / DD-MM-YY / DD_MM date prefixes
+            # without false-matching version numbers like '1.2_Spec.pdf' or invalid dates like '99-99_Report.pdf'
+            iso_date_re = r'\d{4}[_.\-/](?:0?[1-9]|1[0-2])[_.\-/](?:0?[1-9]|[12]\d|3[01])'
+            dmy_full_re = r'(?:0?[1-9]|[12]\d|3[01])[_.\-/](?:0?[1-9]|1[0-2])[_.\-/](?:\d{4}|\d{2})'
+            dm_short_re = r'(?:0[1-9]|[12]\d|3[01])[_.\-/](?:0[1-9]|1[0-2])'
+            date_prefix_re = rf'^(?:{iso_date_re}|{dmy_full_re}|{dm_short_re})(?=[_.\-\s]|$)'
+            has_date = re.match(date_prefix_re, base) is not None
             if not has_date:
-                from datetime import datetime
                 date_prefix = datetime.now().strftime("%d_%m_%Y")
                 base = f"{date_prefix}_{base}"
         
-        has_modifications = False
+        has_modifications = bool(getattr(self, "pages_modified", False))
         has_signature = False
         
         for item in self.scene.items():
@@ -3324,10 +4563,12 @@ Categories=Office;Graphics;
                 continue
             if item == self.ghost_item:
                 continue
+            if item is self.highlight_preview_item:
+                continue
             if isinstance(item, SearchHighlightItem):
                 continue
-            # Any user-added element counts as a modification
-            if isinstance(item, (MovableTextItem, MovablePixmapItem)):
+            # Any user-added element (including highlights/comments) counts as a modification
+            if isinstance(item, (MovableTextItem, MovablePixmapItem, HighlightItem)):
                 has_modifications = True
                 if isinstance(item, MovablePixmapItem) and item.type_str == "signature":
                     has_signature = True
@@ -3340,20 +4581,37 @@ Categories=Office;Graphics;
         
         return base + suffix + ".pdf"
 
-    def save_to_history(self):
-        # Capture current state BEFORE it is modified by an action.
-        state = {
+    def _reset_history_coalesce(self):
+        self._history_coalesce_key = None
+
+    def _capture_history_snapshot(self):
+        return {
             "items_json": self.get_state(),
             "pdf_bytes": self.original_pdf_bytes,
             "z_highlight": self.z_highlight,
             "z_general": self.z_general,
-            "z_comment": self.z_comment
+            "z_comment": self.z_comment,
+            "pages_modified": bool(getattr(self, "pages_modified", False)),
         }
+
+    def _commit_history_snapshot(self, state):
+        self._history_coalesce_timer.stop()
+        self._history_coalesce_key = None
         self.undo_stack.append(state)
         if len(self.undo_stack) > self.max_history:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
         self.update_undo_redo_buttons()
+
+    def _save_history_coalesced(self, key):
+        if not self._history_coalesce_timer.isActive() or self._history_coalesce_key != key:
+            self._commit_history_snapshot(self._capture_history_snapshot())
+            self._history_coalesce_key = key
+        self._history_coalesce_timer.start()
+
+    def save_to_history(self):
+        # Capture current state BEFORE it is modified by an action.
+        self._commit_history_snapshot(self._capture_history_snapshot())
 
     def update_undo_redo_buttons(self):
         undo_count = len(self.undo_stack)
@@ -3368,15 +4626,11 @@ Categories=Office;Graphics;
     def undo(self):
         if not self.undo_stack:
             return
+        self._history_coalesce_timer.stop()
+        self._history_coalesce_key = None
         
         # Save CURRENT state to redo stack
-        current_state = {
-            "items_json": self.get_state(),
-            "pdf_bytes": self.original_pdf_bytes,
-            "z_highlight": self.z_highlight,
-            "z_general": self.z_general,
-            "z_comment": self.z_comment
-        }
+        current_state = self._capture_history_snapshot()
         self.redo_stack.append(current_state)
         
         # Restore state from undo stack
@@ -3387,15 +4641,11 @@ Categories=Office;Graphics;
     def redo(self):
         if not self.redo_stack:
             return
+        self._history_coalesce_timer.stop()
+        self._history_coalesce_key = None
         
         # Save CURRENT state to undo stack
-        current_state = {
-            "items_json": self.get_state(),
-            "pdf_bytes": self.original_pdf_bytes,
-            "z_highlight": self.z_highlight,
-            "z_general": self.z_general,
-            "z_comment": self.z_comment
-        }
+        current_state = self._capture_history_snapshot()
         self.undo_stack.append(current_state)
         
         # Restore state from redo stack
@@ -3404,27 +4654,63 @@ Categories=Office;Graphics;
         self.update_undo_redo_buttons()
 
     def _apply_history_state(self, state):
+        self.cancel_active_tool()
         self.z_highlight = state["z_highlight"]
         self.z_general = state["z_general"]
         self.z_comment = state["z_comment"]
+        if "pages_modified" in state:
+            self.pages_modified = bool(state["pages_modified"])
         
         if state["pdf_bytes"] != self.original_pdf_bytes:
+            self._close_doc()
             self.original_pdf_bytes = state["pdf_bytes"]
             self.doc = fitz.open("pdf", self.original_pdf_bytes)
-            self.load_pdf()
+            self.load_pdf(refresh_search=False)
         else:
-            # Clear items but keep background
+            # Clear annotation items safely while keeping PDF backgrounds and search highlights
             for item in list(self.scene.items()):
-                if item not in self.pdf_bg_items and item != self.ghost_item and item != self.highlight_preview_item and not isinstance(item, SearchHighlightItem):
+                if (
+                    item not in self.pdf_bg_items
+                    and item != self.ghost_item
+                    and item != self.highlight_preview_item
+                    and not isinstance(item, SearchHighlightItem)
+                ):
                     if isinstance(item, HighlightItem):
-                        if item.comment_box: self.scene.removeItem(item.comment_box)
-                        if item.comment_line: self.scene.removeItem(item.comment_line)
-                    self.scene.removeItem(item)
+                        self._safe_remove_scene_item(item.comment_box)
+                        self._safe_remove_scene_item(item.comment_line)
+                    self._safe_remove_scene_item(item)
         
         self.restore_state(state["items_json"])
 
+    def _get_page_for_item(self, item):
+        """Assign an item to the PDF page with maximum vertical visual overlap (falls back to None if off all pages)."""
+        if not self.page_rects:
+            return None
+        bounds = item.sceneBoundingRect()
+        top_y = bounds.top()
+        bot_y = bounds.bottom()
+        best_rect = None
+        best_overlap = 0.0
+        for rect in self.page_rects:
+            p_top = rect['start_y']
+            p_bot = p_top + rect['height']
+            overlap = min(bot_y, p_bot) - max(top_y, p_top)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_rect = rect
+        if best_rect is not None:
+            return best_rect
+        # Fallback for zero-height horizontal lines touching a page boundary
+        if top_y == bot_y:
+            return self.get_page_for_y(top_y)
+        return None
+
     def save_pdf(self):
-        if not self.doc: return
+        if not self.doc:
+            return
+        if len(self.doc) == 0:
+            QMessageBox.warning(self, "Warning", "Cannot save a PDF with zero pages.")
+            return
         
         suggested_name = self._build_save_filename()
         
@@ -3437,261 +4723,372 @@ Categories=Office;Graphics;
             initial_path = suggested_name
             
         file_path, _ = QFileDialog.getSaveFileName(self, "Save PDF", initial_path, "PDF Files (*.pdf)")
-        if not file_path: return
-        
-        self.session_save_dir = os.path.dirname(file_path)
-        
-        # Open a fresh copy of the original PDF bytes so we don't permanently bake items into our live viewer
-        out_doc = fitz.open("pdf", self.original_pdf_bytes)
-        
-        # Iterate through items in REVERSED order (back to front) to respect Z-order in PDF export
-        for item in reversed(self.scene.items()):
-            if item in self.pdf_bg_items:
-                continue
-            if item == self.ghost_item:
-                continue
-            if item is self.highlight_preview_item:
-                continue
-            if isinstance(item, SearchHighlightItem):
-                continue
-                
-            pos = item.scenePos()
-            page_info = self.get_page_for_y(pos.y())
-            
-            if not page_info:
-                continue # item is outside any page bounds
-                
-            page_num = page_info['page_num']
-            start_y = page_info['start_y']
-            
-            page = out_doc[page_num]
-            
-            # Convert qt scene coordinates to pdf coordinates
-            pdf_x = pos.x() / PDF_ZOOM
-            pdf_y = (pos.y() - start_y) / PDF_ZOOM
-            
-            if isinstance(item, MovableTextItem):
-                text = item.toPlainText()
-                color = item.defaultTextColor()
-                r, g, b, _ = color.getRgbF()
-                fitz_color = (r, g, b)
-                pdf_font_size = (item.font_size * item.scale()) / PDF_ZOOM * 1.33 
-                
-                font = item.font()
-                fm = QFontMetricsF(font)
-                scale = item.scale()
-                
-                is_bold = getattr(item, 'font_bold', False)
-                is_italic = getattr(item, 'font_italic', False)
-                is_underline = getattr(item, 'font_underline', False)
-                
-                family_lower = getattr(item, 'font_family', 'courier').lower()
-                if any(m in family_lower for m in ["courier", "consolas", "monaco", "mono", "code"]):
-                    base_font = "cour"
-                elif any(s in family_lower for s in ["times", "georgia", "serif"]):
-                    base_font = "times"
-                else:
-                    base_font = "helv"
-                
-                if base_font == "cour":
-                    if is_bold and is_italic: fitz_fontname = "courier-boldoblique"
-                    elif is_bold: fitz_fontname = "courier-bold"
-                    elif is_italic: fitz_fontname = "courier-oblique"
-                    else: fitz_fontname = "courier"
-                elif base_font == "times":
-                    if is_bold and is_italic: fitz_fontname = "times-bolditalic"
-                    elif is_bold: fitz_fontname = "times-bold"
-                    elif is_italic: fitz_fontname = "times-italic"
-                    else: fitz_fontname = "times-roman"
-                else:
-                    if is_bold and is_italic: fitz_fontname = "helvetica-boldoblique"
-                    elif is_bold: fitz_fontname = "helvetica-bold"
-                    elif is_italic: fitz_fontname = "helvetica-oblique"
-                    else: fitz_fontname = "helvetica"
-                
-                rot = item.rotation()
-                morph = None
-                if rot != 0:
-                    center_scene = item.mapToScene(item.transformOriginPoint())
-                    cx = center_scene.x() / PDF_ZOOM
-                    cy = (center_scene.y() - start_y) / PDF_ZOOM
-                    morph = (fitz.Point(cx, cy), fitz.Matrix(-rot))
-                
-                lines = text.split('\n')
-                for i, line_text in enumerate(lines):
-                    line_ascent_scene = (fm.ascent() + i * fm.lineSpacing()) * scale
-                    line_pdf_y = pdf_y + (line_ascent_scene / PDF_ZOOM)
-                    
-                    if item.letter_spacing == 0.0:
-                        page.insert_text(fitz.Point(pdf_x, line_pdf_y), line_text, fontsize=pdf_font_size, color=fitz_color, fontname=fitz_fontname, morph=morph)
-                    else:
-                        current_x = pdf_x
-                        for char in line_text:
-                            page.insert_text(fitz.Point(current_x, line_pdf_y), char, fontsize=pdf_font_size, color=fitz_color, fontname=fitz_fontname, morph=morph)
-                            advance_scene = fm.horizontalAdvance(char) * scale
-                            current_x += advance_scene / PDF_ZOOM
-                            
-                    if is_underline and line_text:
-                        line_width_scene = fm.horizontalAdvance(line_text) * scale
-                        underline_y_scene = (fm.ascent() + 2 + i * fm.lineSpacing()) * scale
-                        underline_pdf_y = pdf_y + (underline_y_scene / PDF_ZOOM)
-                        pdf_x_end = pdf_x + (line_width_scene / PDF_ZOOM)
-                        page.draw_line(fitz.Point(pdf_x, underline_pdf_y), fitz.Point(pdf_x_end, underline_pdf_y), color=fitz_color, width=1.0 * scale / PDF_ZOOM, morph=morph)
-            
-            elif isinstance(item, HighlightItem):
-                r = item.rect()
-                scene_x = pos.x() + r.x()
-                scene_y = pos.y() + r.y()
-                pdf_x0 = scene_x / PDF_ZOOM
-                pdf_y0 = (scene_y - start_y) / PDF_ZOOM
-                pdf_x1 = pdf_x0 + r.width() / PDF_ZOOM
-                pdf_y1 = pdf_y0 + r.height() / PDF_ZOOM
-                c = item.highlight_color
-                fitz_fill = (c.redF(), c.greenF(), c.blueF())
-                fitz_rect = fitz.Rect(pdf_x0, pdf_y0, pdf_x1, pdf_y1)
-                page.draw_rect(fitz_rect, color=None, fill=fitz_fill, fill_opacity=0.3, width=0)
-                
-                if getattr(item, 'comment_text', "") and item.comment_box and item.comment_line:
-                    # Draw Line
-                    line = item.comment_line.line()
-                    l_start = line.p1()
-                    l_end = line.p2()
-                    
-                    pdf_lx0 = l_start.x() / PDF_ZOOM
-                    pdf_ly0 = (l_start.y() - start_y) / PDF_ZOOM
-                    pdf_lx1 = l_end.x() / PDF_ZOOM
-                    pdf_ly1 = (l_end.y() - start_y) / PDF_ZOOM
-                    
-                    page.draw_line(fitz.Point(pdf_lx0, pdf_ly0), fitz.Point(pdf_lx1, pdf_ly1), color=fitz_fill, width=1.5/PDF_ZOOM)
-                    
-                    # Draw Comment Box
-                    b_rect = item.comment_box.boundingRect()
-                    b_pos = item.comment_box.scenePos()
-                    pdf_bx = b_pos.x() / PDF_ZOOM
-                    pdf_by = (b_pos.y() - start_y) / PDF_ZOOM
-                    pdf_font_size = 12 / PDF_ZOOM * 1.33
-                    lines = item.comment_box.toPlainText().split('\n')
-                    
-                    # Calculate true width and height in PyMuPDF to ensure perfect background sizing
-                    max_text_width = 0
-                    for line in lines:
-                        w = fitz.get_text_length(line, fontname="helv", fontsize=pdf_font_size)
-                        if w > max_text_width:
-                            max_text_width = w
-                            
-                    pdf_bw = max_text_width + 16/PDF_ZOOM  # 8px margin on left and right
-                    # PyQt margins: 8 top, 8 bottom. Each line is 18px line spacing.
-                    pdf_bh = len(lines) * (18.0 / PDF_ZOOM) + 16/PDF_ZOOM 
-                    
-                    # Boundary check to prevent cut-off on the right edge
-                    if pdf_bx + pdf_bw > page.rect.width:
-                        pdf_bx = page.rect.width - pdf_bw - 4/PDF_ZOOM
-                    
-                    # Draw background exactly matching the PyMuPDF text bounds
-                    bg_rect = fitz.Rect(pdf_bx, pdf_by, pdf_bx + pdf_bw, pdf_by + pdf_bh)
-                    # draw translucent black background with grey border UNDER the text but OVER the PDF content
-                    page.draw_rect(bg_rect, color=(0.4, 0.4, 0.4), fill=(0,0,0), fill_opacity=0.85, width=1)
-                    
-                    # Draw text line-by-line
-                    # In PyQt, margin=8, ascent=14.0
-                    current_y = pdf_by + (8 + 14.0) / PDF_ZOOM
-                    for line in lines:
-                        page.insert_text(fitz.Point(pdf_bx + 8/PDF_ZOOM, current_y), line, fontsize=pdf_font_size, color=(1,1,1), fontname="helv")
-                        # Add exact line height from QFontMetricsF
-                        current_y += 18.0 / PDF_ZOOM
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".pdf"):
+            file_path += ".pdf"
 
-            elif isinstance(item, MovablePixmapItem):
-                scale_x = getattr(item, 'scale_x', item.scale())
-                scale_y = getattr(item, 'scale_y', item.scale())
-                if item.type_str in ["rect", "circle", "triangle", "line"]:
-                    fitz_color = (item.color.redF(), item.color.greenF(), item.color.blueF())
-                    fill_color = fitz_color if item.filled else None
-                    width = getattr(item, 'border_width', 3) / PDF_ZOOM
-                    
-                    inner_x = pdf_x + (5 * scale_x / PDF_ZOOM)
-                    inner_y = pdf_y + (5 * scale_y / PDF_ZOOM)
-                    inner_w = 50 * scale_x / PDF_ZOOM
-                    inner_h = 50 * scale_y / PDF_ZOOM
-                    inner_rect = fitz.Rect(inner_x, inner_y, inner_x + inner_w, inner_y + inner_h)
-                    
+        if self.save_pdf_to_path(file_path):
+            self.session_save_dir = os.path.dirname(os.path.abspath(file_path))
+
+    def save_pdf_to_path(self, file_path):
+        """Export the current PDF and all editable annotations atomically to file_path."""
+        if not self.doc or len(self.doc) == 0 or not self.original_pdf_bytes:
+            return False
+
+        dpi_y = float(self.logicalDpiY()) if hasattr(self, "logicalDpiY") and self.logicalDpiY() > 0 else 96.0
+        tmp_path = None
+        out_doc = None
+        try:
+            out_doc = fitz.open("pdf", self.original_pdf_bytes)
+
+            # Bake any /Rotate (90/180/270) while preserving CropBox so all drawing ops use upright visual coords
+            for p_idx in range(len(out_doc)):
+                _normalize_page_for_export(out_doc[p_idx])
+
+            page_font_cache = {}
+
+            # Precompute highlight comment layouts (clamped before drawing connector lines) for Z-ordered rendering
+            comment_line_map = {}
+            comment_box_map = {}
+            for hl in self.scene.items():
+                if not isinstance(hl, HighlightItem):
+                    continue
+                if not (getattr(hl, 'comment_text', "") and hl.comment_box and hl.comment_line):
+                    continue
+                hl_page_info = self._get_page_for_item(hl)
+                if not hl_page_info or hl_page_info['page_num'] >= len(out_doc):
+                    continue
+                hl_pnum = hl_page_info['page_num']
+                hl_start_y = hl_page_info['start_y']
+                hl_page = out_doc[hl_pnum]
+
+                c = hl.highlight_color
+                hl_fill = (c.redF(), c.greenF(), c.blueF())
+
+                cb_font = hl.comment_box.font()
+                cb_fm = QFontMetricsF(cb_font)
+                cb_pt = cb_font.pointSizeF() if cb_font.pointSizeF() > 0 else 12.0
+                cb_pdf_font_size = cb_pt * (dpi_y / DPI)
+                cb_font_chain = _resolve_unicode_font_chain(cb_font.family() or "Arial", cb_font.bold(), cb_font.italic())
+                cb_lines = hl.comment_box.toPlainText().split('\n')
+
+                max_text_w = 0.0
+                for ln in cb_lines:
+                    w = _measure_unicode_text_length(ln, cb_font_chain, cb_pdf_font_size)
+                    if w > max_text_w:
+                        max_text_w = w
+
+                margin_pdf = 8.0 / PDF_ZOOM
+                line_h_pdf = max(cb_fm.lineSpacing(), cb_fm.height(), 1.0) / PDF_ZOOM
+                ascent_pdf = cb_fm.ascent() / PDF_ZOOM
+                pdf_bw = max_text_w + 2.0 * margin_pdf
+                pdf_bh = len(cb_lines) * line_h_pdf + 2.0 * margin_pdf
+
+                b_pos = hl.comment_box.scenePos()
+                pdf_bx = b_pos.x() / PDF_ZOOM
+                pdf_by = (b_pos.y() - hl_start_y) / PDF_ZOOM
+
+                # Clamp horizontally inside page BEFORE computing connector line endpoint
+                if pdf_bx + pdf_bw > hl_page.rect.width:
+                    pdf_bx = max(0.0, hl_page.rect.width - pdf_bw - 4.0 / PDF_ZOOM)
+
+                line_obj = hl.comment_line.line()
+                l_start = line_obj.p1()
+                l_end = line_obj.p2()
+                pdf_lx0 = l_start.x() / PDF_ZOOM
+                pdf_ly0 = (l_start.y() - hl_start_y) / PDF_ZOOM
+                pdf_lx1 = min(l_end.x() / PDF_ZOOM, pdf_bx) if pdf_lx0 <= pdf_bx else max(l_end.x() / PDF_ZOOM, pdf_bx + pdf_bw)
+                pdf_ly1 = (l_end.y() - hl_start_y) / PDF_ZOOM
+
+                comment_line_map[id(hl.comment_line)] = (hl_pnum, fitz.Point(pdf_lx0, pdf_ly0), fitz.Point(pdf_lx1, pdf_ly1), hl_fill)
+                comment_box_map[id(hl.comment_box)] = (
+                    hl_pnum,
+                    fitz.Rect(pdf_bx, pdf_by, pdf_bx + pdf_bw, pdf_by + pdf_bh),
+                    cb_lines,
+                    cb_font_chain,
+                    cb_pdf_font_size,
+                    margin_pdf,
+                    ascent_pdf,
+                    line_h_pdf,
+                )
+
+            # Iterate through items in REVERSED order (back to front) to respect exact scene Z-order in PDF export
+            for item in reversed(self.scene.items()):
+                if item in self.pdf_bg_items:
+                    continue
+                if item == self.ghost_item:
+                    continue
+                if item is self.highlight_preview_item:
+                    continue
+                if item is self.current_drawing_path:
+                    continue
+                if isinstance(item, SearchHighlightItem):
+                    continue
+
+                item_id = id(item)
+                if item_id in comment_line_map:
+                    c_pnum, lp0, lp1, l_color = comment_line_map[item_id]
+                    out_doc[c_pnum].draw_line(lp0, lp1, color=l_color, width=1.5 / PDF_ZOOM)
+                    continue
+
+                if item_id in comment_box_map:
+                    c_pnum, bg_rect, cb_lines, cb_chain, cb_fs, m_pdf, asc_pdf, lh_pdf = comment_box_map[item_id]
+                    c_page = out_doc[c_pnum]
+                    c_page.draw_rect(bg_rect, color=(0.4, 0.4, 0.4), fill=(0, 0, 0), fill_opacity=0.85, width=1.0)
+                    cur_y = bg_rect.y0 + m_pdf + asc_pdf
+                    for ln in cb_lines:
+                        _write_unicode_line(
+                            c_page,
+                            bg_rect.x0 + m_pdf,
+                            cur_y,
+                            ln,
+                            cb_chain,
+                            cb_fs,
+                            (1, 1, 1),
+                            page_font_cache=page_font_cache,
+                        )
+                        cur_y += lh_pdf
+                    continue
+
+                page_info = self._get_page_for_item(item)
+                if not page_info or page_info['page_num'] >= len(out_doc):
+                    continue  # item is completely outside all page bounds
+
+                page_num = page_info['page_num']
+                start_y = page_info['start_y']
+                page = out_doc[page_num]
+
+                if isinstance(item, MovableTextItem):
+                    text = item.toPlainText()
+                    color = item.defaultTextColor()
+                    r, g, b, _ = color.getRgbF()
+                    fitz_color = (r, g, b)
+
+                    font = item.font()
+                    fm = QFontMetricsF(font)
+                    scale = item.scale() if item.scale() > 0 else 1.0
+                    pdf_font_size = (item.font_size * scale) * (dpi_y / DPI)
+
+                    is_bold = getattr(item, 'font_bold', False)
+                    is_italic = getattr(item, 'font_italic', False)
+                    is_underline = getattr(item, 'font_underline', False)
+                    font_chain = _resolve_unicode_font_chain(
+                        getattr(item, 'font_family', 'Courier New'),
+                        bold=is_bold,
+                        italic=is_italic,
+                    )
+
+                    # Compute exact unrotated scaled top-left around the true scene pivot
+                    origin = item.transformOriginPoint()
+                    center_scene = item.mapToScene(origin)
+                    unrot_tl_x = center_scene.x() - origin.x() * scale
+                    unrot_tl_y = center_scene.y() - origin.y() * scale
+                    pdf_x = unrot_tl_x / PDF_ZOOM
+                    pdf_y = (unrot_tl_y - start_y) / PDF_ZOOM
+
                     rot = item.rotation()
                     morph = None
                     if rot != 0:
-                        cx = pdf_x + (30 * scale_x) / PDF_ZOOM
-                        cy = pdf_y + (30 * scale_y) / PDF_ZOOM
+                        cx = center_scene.x() / PDF_ZOOM
+                        cy = (center_scene.y() - start_y) / PDF_ZOOM
                         morph = (fitz.Point(cx, cy), fitz.Matrix(-rot))
-                    
-                    if item.type_str == "rect":
-                        page.draw_rect(inner_rect, color=fitz_color, fill=fill_color, width=width, morph=morph)
-                    elif item.type_str == "circle":
-                        page.draw_oval(inner_rect, color=fitz_color, fill=fill_color, width=width, morph=morph)
-                    elif item.type_str == "triangle":
-                        p1 = fitz.Point(inner_rect.x0 + inner_w / 2, inner_rect.y0)
-                        p2 = fitz.Point(inner_rect.x1, inner_rect.y1)
-                        p3 = fitz.Point(inner_rect.x0, inner_rect.y1)
-                        page.draw_polygon([p1, p2, p3], color=fitz_color, fill=fill_color, width=width, morph=morph)
-                    elif item.type_str == "line":
-                        p1 = fitz.Point(pdf_x + (5 * scale_x / PDF_ZOOM), pdf_y + (30 * scale_y / PDF_ZOOM))
-                        p2 = fitz.Point(pdf_x + (55 * scale_x / PDF_ZOOM), pdf_y + (30 * scale_y / PDF_ZOOM))
-                        page.draw_line(p1, p2, color=fitz_color, width=width, morph=morph)
-                elif item.type_str == "brush" and hasattr(item, 'drawing_points'):
-                    fitz_color = (item.color.redF(), item.color.greenF(), item.color.blueF())
-                    width = getattr(item, 'border_width', 3) / PDF_ZOOM
-                    
-                    pdf_points = []
-                    for px, py in item.drawing_points:
-                        pdf_px = pdf_x + (px * scale_x / PDF_ZOOM)
-                        pdf_py = pdf_y + (py * scale_y / PDF_ZOOM)
-                        pdf_points.append(fitz.Point(pdf_px, pdf_py))
-                        
+
+                    lines = text.split('\n')
+                    for i, line_text in enumerate(lines):
+                        line_ascent_scene = (fm.ascent() + i * fm.lineSpacing()) * scale
+                        line_pdf_y = pdf_y + (line_ascent_scene / PDF_ZOOM)
+
+                        if item.letter_spacing == 0.0:
+                            _write_unicode_line(
+                                page, pdf_x, line_pdf_y, line_text, font_chain, pdf_font_size, fitz_color,
+                                morph=morph, page_font_cache=page_font_cache,
+                            )
+                            line_width_pdf = _measure_unicode_text_length(line_text, font_chain, pdf_font_size)
+                        else:
+                            char_advances = [(fm.horizontalAdvance(ch) * scale) / PDF_ZOOM for ch in line_text]
+                            _write_unicode_line(
+                                page, pdf_x, line_pdf_y, line_text, font_chain, pdf_font_size, fitz_color,
+                                morph=morph, char_advances=char_advances, page_font_cache=page_font_cache,
+                            )
+                            line_width_pdf = sum(char_advances)
+
+                        if is_underline and line_text:
+                            underline_y_scene = (fm.ascent() + 2 + i * fm.lineSpacing()) * scale
+                            underline_pdf_y = pdf_y + (underline_y_scene / PDF_ZOOM)
+                            pdf_x_end = pdf_x + line_width_pdf
+                            page.draw_line(
+                                fitz.Point(pdf_x, underline_pdf_y),
+                                fitz.Point(pdf_x_end, underline_pdf_y),
+                                color=fitz_color,
+                                width=1.0 * scale / PDF_ZOOM,
+                                morph=morph,
+                            )
+
+                elif isinstance(item, HighlightItem):
+                    r = item.rect()
+                    tl_scene = item.mapToScene(r.topLeft())
+                    br_scene = item.mapToScene(r.bottomRight())
+                    pdf_x0 = min(tl_scene.x(), br_scene.x()) / PDF_ZOOM
+                    pdf_y0 = (min(tl_scene.y(), br_scene.y()) - start_y) / PDF_ZOOM
+                    pdf_x1 = max(tl_scene.x(), br_scene.x()) / PDF_ZOOM
+                    pdf_y1 = (max(tl_scene.y(), br_scene.y()) - start_y) / PDF_ZOOM
+                    c = item.highlight_color
+                    fitz_fill = (c.redF(), c.greenF(), c.blueF())
+                    fitz_rect = fitz.Rect(pdf_x0, pdf_y0, pdf_x1, pdf_y1)
+                    page.draw_rect(fitz_rect, color=None, fill=fitz_fill, fill_opacity=0.3, width=0)
+
+                elif isinstance(item, MovablePixmapItem):
+                    scale_x = getattr(item, 'scale_x', 1.0)
+                    scale_y = getattr(item, 'scale_y', 1.0)
+                    avg_scale = (abs(scale_x) + abs(scale_y)) / 2.0
                     rot = item.rotation()
+
+                    # Align directly with MovablePixmapItem's unified T(pos)*T(origin)*R(rot)*S(sx,sy)*T(-origin)
+                    origin = item.transformOriginPoint()
+                    center_scene = item.mapToScene(origin)
+                    unrot_tl_x = center_scene.x() - origin.x() * scale_x
+                    unrot_tl_y = center_scene.y() - origin.y() * scale_y
+                    pdf_x = unrot_tl_x / PDF_ZOOM
+                    pdf_y = (unrot_tl_y - start_y) / PDF_ZOOM
+
                     morph = None
                     if rot != 0:
-                        orig_rect = item.boundingRect()
-                        cx = pdf_x + (orig_rect.width() * scale_x / 2) / PDF_ZOOM
-                        cy = pdf_y + (orig_rect.height() * scale_y / 2) / PDF_ZOOM
+                        cx = center_scene.x() / PDF_ZOOM
+                        cy = (center_scene.y() - start_y) / PDF_ZOOM
                         morph = (fitz.Point(cx, cy), fitz.Matrix(-rot))
-                        
-                    if len(pdf_points) > 1:
-                        page.draw_polyline(pdf_points, color=fitz_color, width=width, morph=morph)
-                else:
-                    img = item.pixmap().toImage()
-                    rot = item.rotation()
-                    if rot != 0:
-                        trans = QTransform().rotate(rot)
-                        img = img.transformed(trans, Qt.TransformationMode.SmoothTransformation)
-                    
-                    pdf_w = (img.width() * scale_x) / PDF_ZOOM
-                    pdf_h = (img.height() * scale_y) / PDF_ZOOM
-                    
-                    orig_rect = item.boundingRect()
-                    scaled_orig_w = orig_rect.width() * scale_x
-                    scaled_orig_h = orig_rect.height() * scale_y
-                    center_x = pdf_x + (scaled_orig_w / 2) / PDF_ZOOM
-                    center_y = pdf_y + (scaled_orig_h / 2) / PDF_ZOOM
-                    
-                    pdf_rect = fitz.Rect(center_x - pdf_w/2, center_y - pdf_h/2, center_x + pdf_w/2, center_y + pdf_h/2)
-                    
-                    if item.img_path and rot == 0:
-                        page.insert_image(pdf_rect, filename=item.img_path)
+
+                    if item.type_str in ["rect", "circle", "triangle", "line"]:
+                        qc = item.color if isinstance(item.color, QColor) else QColor(item.color)
+                        fitz_color = (qc.redF(), qc.greenF(), qc.blueF())
+                        fill_color = fitz_color if getattr(item, 'filled', False) else None
+                        width = getattr(item, 'border_width', 3) * avg_scale / PDF_ZOOM
+
+                        inner_x = pdf_x + (5 * scale_x / PDF_ZOOM)
+                        inner_y = pdf_y + (5 * scale_y / PDF_ZOOM)
+                        inner_w = 50 * scale_x / PDF_ZOOM
+                        inner_h = 50 * scale_y / PDF_ZOOM
+                        inner_rect = fitz.Rect(inner_x, inner_y, inner_x + inner_w, inner_y + inner_h)
+
+                        if item.type_str == "rect":
+                            page.draw_rect(inner_rect, color=fitz_color, fill=fill_color, width=width, morph=morph)
+                        elif item.type_str == "circle":
+                            page.draw_oval(inner_rect, color=fitz_color, fill=fill_color, width=width, morph=morph)
+                        elif item.type_str == "triangle":
+                            p1 = fitz.Point(inner_rect.x0 + inner_w / 2, inner_rect.y0)
+                            p2 = fitz.Point(inner_rect.x1, inner_rect.y1)
+                            p3 = fitz.Point(inner_rect.x0, inner_rect.y1)
+                            page.draw_polygon([p1, p2, p3], color=fitz_color, fill=fill_color, width=width, morph=morph)
+                        elif item.type_str == "line":
+                            p1 = fitz.Point(pdf_x + (5 * scale_x / PDF_ZOOM), pdf_y + (30 * scale_y / PDF_ZOOM))
+                            p2 = fitz.Point(pdf_x + (55 * scale_x / PDF_ZOOM), pdf_y + (30 * scale_y / PDF_ZOOM))
+                            page.draw_line(p1, p2, color=fitz_color, width=width, morph=morph)
+                    elif item.type_str == "brush" and hasattr(item, 'drawing_points'):
+                        qc = item.color if isinstance(item.color, QColor) else QColor(item.color)
+                        fitz_color = (qc.redF(), qc.greenF(), qc.blueF())
+                        width = getattr(item, 'border_width', 3) * avg_scale / PDF_ZOOM
+
+                        pdf_points = [
+                            fitz.Point(pdf_x + (px * scale_x / PDF_ZOOM), pdf_y + (py * scale_y / PDF_ZOOM))
+                            for px, py in item.drawing_points
+                        ]
+                        if len(pdf_points) > 1:
+                            page.draw_polyline(
+                                pdf_points,
+                                color=fitz_color,
+                                width=width,
+                                lineCap=1,
+                                lineJoin=1,
+                                morph=morph,
+                            )
                     else:
+                        pm = item.pixmap()
+                        if pm.isNull() or pm.width() <= 0 or pm.height() <= 0:
+                            continue
+
+                        pm_rect = QRectF(0.0, 0.0, float(pm.width()), float(pm.height()))
+                        if rot == 0:
+                            pdf_rect = fitz.Rect(
+                                pdf_x,
+                                pdf_y,
+                                pdf_x + (pm_rect.width() * scale_x) / PDF_ZOOM,
+                                pdf_y + (pm_rect.height() * scale_y) / PDF_ZOOM,
+                            )
+                            export_img = pm.toImage()
+                        else:
+                            # Render directly through item.sceneTransform() so non-uniform scale + rotation match canvas exactly
+                            sb = item.sceneTransform().mapRect(pm_rect)
+                            if sb.width() <= 0 or sb.height() <= 0:
+                                continue
+                            max_dim = max(sb.width(), sb.height())
+                            render_factor = min(2.0, 2400.0 / max(max_dim, 1.0))
+                            out_w = max(1, int(round(sb.width() * render_factor)))
+                            out_h = max(1, int(round(sb.height() * render_factor)))
+                            export_img = QImage(out_w, out_h, QImage.Format.Format_ARGB32_Premultiplied)
+                            export_img.fill(Qt.GlobalColor.transparent)
+                            p = QPainter(export_img)
+                            p.setRenderHints(
+                                QPainter.RenderHint.Antialiasing
+                                | QPainter.RenderHint.SmoothPixmapTransform
+                            )
+                            p.scale(out_w / sb.width(), out_h / sb.height())
+                            p.translate(-sb.x(), -sb.y())
+                            p.setTransform(item.sceneTransform(), combine=True)
+                            p.drawPixmap(0, 0, pm)
+                            p.end()
+
+                            pdf_rect = fitz.Rect(
+                                sb.left() / PDF_ZOOM,
+                                (sb.top() - start_y) / PDF_ZOOM,
+                                sb.right() / PDF_ZOOM,
+                                (sb.bottom() - start_y) / PDF_ZOOM,
+                            )
+
+                        # Always serialize from in-memory pixmap bytes (never re-read item.img_path from disk)
                         byte_array = QByteArray()
                         buffer = QBuffer(byte_array)
                         buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-                        img.save(buffer, "PNG")
-                        page.insert_image(pdf_rect, stream=byte_array.data())
+                        export_img.save(buffer, "PNG")
+                        page.insert_image(pdf_rect, stream=bytes(byte_array.data()), keep_proportion=False)
 
-        state_json = self.get_state()
-        out_doc.embfile_add("original_pdf", self.original_pdf_bytes, filename="original.pdf")
-        out_doc.embfile_add("editor_state", state_json.encode("utf-8"), filename="state.json")
-        out_doc.save(file_path)
+            state_json = self.get_state()
+            existing_embs = set(out_doc.embfile_names())
+            for emb_name in ("original_pdf", "editor_state"):
+                if emb_name in existing_embs:
+                    out_doc.embfile_del(emb_name)
+            out_doc.embfile_add("original_pdf", self.original_pdf_bytes, filename="original.pdf")
+            out_doc.embfile_add("editor_state", state_json.encode("utf-8"), filename="state.json")
+
+            target_dir = os.path.dirname(os.path.abspath(file_path)) or "."
+            os.makedirs(target_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".save_", suffix=".pdf.tmp", dir=target_dir)
+            os.close(fd)
+            out_doc.save(tmp_path, garbage=4, deflate=True)
+            out_doc.close()
+            out_doc = None
+            os.replace(tmp_path, file_path)
+            tmp_path = None
+            return True
+        except Exception as e:
+            logger.error(f"Failed to save PDF to '{file_path}': {e}", exc_info=True)
+            if out_doc is not None:
+                try:
+                    out_doc.close()
+                except Exception:
+                    pass
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            QMessageBox.critical(self, "Error Saving PDF", f"Could not save PDF file:\n{file_path}\n\n{e}")
+            return False
 
     def print_pdf(self):
-        if not self.doc:
+        if not self.doc or not self.page_rects:
             return
             
         from PyQt6.QtPrintSupport import QPrinter, QPrintDialog
-        from PyQt6.QtGui import QPainter
         
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         if self.original_filename:
@@ -3700,76 +5097,149 @@ Categories=Office;Graphics;
             printer.setDocName("Document")
             
         dialog = QPrintDialog(printer, self)
-        if dialog.exec() == QPrintDialog.DialogCode.Accepted:
-            # Save selection
-            selected_items = self.scene.selectedItems()
-            self.scene.clearSelection()
-            
-            # Save tool state & ghost visibility
-            ghost_visible = False
-            preview_visible = False
-            if self.ghost_item:
-                ghost_visible = self.ghost_item.isVisible()
-                self.ghost_item.setVisible(False)
-            if self.highlight_preview_item:
-                preview_visible = self.highlight_preview_item.isVisible()
-                self.highlight_preview_item.setVisible(False)
-            search_items_to_restore = []
-            for item in getattr(self, 'search_highlight_items', []):
-                if item.isVisible():
-                    search_items_to_restore.append(item)
-                    item.setVisible(False)
-                
-            # Temporarily hide floating menu
-            if hasattr(self, 'floating_menu'):
-                self.floating_menu.hide()
-                
-            prev_scale = self._rendered_pdf_scale
-            upgraded_for_print = False
-            if prev_scale is None or prev_scale < 2.0:
-                self.refresh_pdf_page_pixmaps(force_scale=2.0)
-                upgraded_for_print = True
+        dialog.setMinMax(1, len(self.page_rects))
+        if dialog.exec() != QPrintDialog.DialogCode.Accepted:
+            return
 
-            painter = QPainter(printer)
+        total_pages = len(self.page_rects)
+        pr_range = printer.printRange()
+        if pr_range == QPrinter.PrintRange.PageRange:
+            start_p = max(1, printer.fromPage()) if printer.fromPage() > 0 else 1
+            end_p = min(total_pages, printer.toPage()) if printer.toPage() > 0 else total_pages
+            if start_p > end_p:
+                start_p, end_p = end_p, start_p
+            page_indices = list(range(start_p - 1, end_p))
+        elif pr_range == QPrinter.PrintRange.CurrentPage:
+            cur_idx = max(0, min(total_pages - 1, self._get_current_page_index()))
+            page_indices = [cur_idx]
+        else:
+            page_indices = list(range(total_pages))
+
+        if printer.pageOrder() == QPrinter.PageOrder.LastPageFirst:
+            page_indices.reverse()
+        if not page_indices:
+            return
+
+        # Save selection and overlay visibility before printing
+        selected_items = list(self.scene.selectedItems())
+        self.scene.clearSelection()
+
+        ghost_visible = False
+        preview_visible = False
+        drawing_visible = False
+        if self.ghost_item:
+            ghost_visible = self.ghost_item.isVisible()
+            self.ghost_item.setVisible(False)
+        if self.highlight_preview_item:
+            preview_visible = self.highlight_preview_item.isVisible()
+            self.highlight_preview_item.setVisible(False)
+        if self.current_drawing_path:
+            drawing_visible = self.current_drawing_path.isVisible()
+            self.current_drawing_path.setVisible(False)
+        search_items_to_restore = []
+        for item in getattr(self, 'search_highlight_items', []):
+            if item.isVisible():
+                search_items_to_restore.append(item)
+                item.setVisible(False)
+        if hasattr(self, 'floating_menu'):
+            self.floating_menu.hide()
+
+        painter = QPainter()
+        try:
+            # Configure first page orientation before opening the painter
+            first_page = self.doc[self.page_rects[page_indices[0]]['page_num']]
+            first_orient = (
+                QPageLayout.Orientation.Landscape
+                if first_page.rect.width > first_page.rect.height
+                else QPageLayout.Orientation.Portrait
+            )
+            printer.setPageOrientation(first_orient)
+
+            if not painter.begin(printer):
+                logger.warning("QPainter.begin(printer) failed; print job aborted.")
+                QMessageBox.warning(self, "Print Failed", "Could not start printing to the selected printer.")
+                return
+
             painter.setRenderHints(
                 QPainter.RenderHint.Antialiasing
                 | QPainter.RenderHint.TextAntialiasing
                 | QPainter.RenderHint.SmoothPixmapTransform
             )
-            try:
-                for i, p_rect in enumerate(self.page_rects):
-                    if i > 0:
-                        printer.newPage()
-                    
-                    # Original PDF page size in points
-                    page = self.doc[p_rect['page_num']]
-                    p_width = page.rect.width
-                    p_height = page.rect.height
-                    
-                    # Rect in the QGraphicsScene corresponding to this page
+
+            print_render_scale = 2.0
+            for out_idx, rect_idx in enumerate(page_indices):
+                p_rect = self.page_rects[rect_idx]
+                page_num = p_rect['page_num']
+                page = self.doc[page_num]
+                p_width = page.rect.width
+                p_height = page.rect.height
+
+                page_orient = (
+                    QPageLayout.Orientation.Landscape
+                    if p_width > p_height
+                    else QPageLayout.Orientation.Portrait
+                )
+                if out_idx > 0:
+                    printer.setPageOrientation(page_orient)
+                    if not printer.newPage():
+                        raise RuntimeError("Printer rejected newPage() during multi-page print.")
+
+                # Lazily upgrade ONLY the currently printed page to 300 DPI to avoid OOM on large PDFs
+                bg_item = self.pdf_bg_items[page_num] if 0 <= page_num < len(self.pdf_bg_items) else None
+                saved_pm = None
+                saved_tf = None
+                if bg_item is not None and self._page_rendered_scales.get(page_num, 0.0) < print_render_scale:
+                    saved_pm = bg_item.pixmap()
+                    saved_tf = bg_item.transform()
+                    hi_pm, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=print_render_scale)
+                    self._apply_page_pixmap_to_item(bg_item, hi_pm, base_w, base_h)
+
+                try:
                     scene_rect = QRectF(0, p_rect['start_y'], p_width * PDF_ZOOM, p_height * PDF_ZOOM)
-                    
-                    # Get printable area on the printer page in pixels at the printer's resolution
+                    # QPainter on non-fullPage QPrinter already has origin (0, 0) at printable margin top-left
                     printer_rect = printer.pageLayout().paintRectPixels(printer.resolution())
-                    
-                    # Render the scene_rect onto the printer_rect
-                    self.scene.render(painter, QRectF(printer_rect), scene_rect)
-            finally:
+                    target_rect = (
+                        QRectF(printer_rect)
+                        if printer.fullPage()
+                        else QRectF(0.0, 0.0, float(printer_rect.width()), float(printer_rect.height()))
+                    )
+                    self.scene.render(painter, target_rect, scene_rect)
+                finally:
+                    if bg_item is not None and saved_pm is not None:
+                        bg_item.setPixmap(saved_pm)
+                        bg_item.setTransform(saved_tf)
+        except Exception as e:
+            logger.error(f"Printing failed: {e}", exc_info=True)
+            QMessageBox.critical(self, "Print Error", f"An error occurred while printing:\n{e}")
+        finally:
+            if painter.isActive():
                 painter.end()
-                if upgraded_for_print:
-                    self.refresh_pdf_page_pixmaps(force_scale=prev_scale or self._get_target_pdf_render_scale())
-            
-            # Restore selection
             for item in selected_items:
-                item.setSelected(True)
-                
-            # Restore ghost visibility
+                try:
+                    if item.scene() == self.scene:
+                        item.setSelected(True)
+                except RuntimeError:
+                    pass
             if self.ghost_item:
-                self.ghost_item.setVisible(ghost_visible)
+                try:
+                    self.ghost_item.setVisible(ghost_visible)
+                except RuntimeError:
+                    pass
             if self.highlight_preview_item:
-                self.highlight_preview_item.setVisible(preview_visible)
+                try:
+                    self.highlight_preview_item.setVisible(preview_visible)
+                except RuntimeError:
+                    pass
+            if self.current_drawing_path:
+                try:
+                    self.current_drawing_path.setVisible(drawing_visible)
+                except RuntimeError:
+                    pass
             for item in search_items_to_restore:
-                item.setVisible(True)
+                try:
+                    item.setVisible(True)
+                except RuntimeError:
+                    pass
 
     # -------------------------------------------------------------
     # Search Functionality
@@ -3780,15 +5250,14 @@ Categories=Office;Graphics;
             self.search_input.selectAll()
 
     def clear_search(self):
+        if hasattr(self, '_search_debounce_timer'):
+            self._search_debounce_timer.stop()
         for item in getattr(self, 'search_highlight_items', []):
-            try:
-                if item.scene() == self.scene:
-                    self.scene.removeItem(item)
-            except RuntimeError:
-                pass
+            self._safe_remove_scene_item(item)
         self.search_highlight_items.clear()
         self.search_matches.clear()
         self.current_search_index = -1
+        self._search_truncated = False
         if hasattr(self, 'lbl_search_count'):
             self.lbl_search_count.setText("0 / 0")
             self.lbl_search_count.setStyleSheet("color: #888888; font-weight: bold; margin-left: 4px; margin-right: 4px;")
@@ -3802,9 +5271,19 @@ Categories=Office;Graphics;
         if not query:
             self.clear_search()
             return
-        self.perform_search(query)
+        self._search_debounce_timer.start(180)
+
+    def schedule_search_refresh_if_active(self):
+        if hasattr(self, 'search_input') and self.search_input.text().strip():
+            self._search_debounce_timer.start(180)
+
+    def refresh_search_if_active(self):
+        if hasattr(self, 'search_input') and self.search_input.text().strip():
+            self.perform_search()
 
     def perform_search(self, query=None):
+        if hasattr(self, '_search_debounce_timer'):
+            self._search_debounce_timer.stop()
         if query is None:
             query = self.search_input.text().strip()
         if not query:
@@ -3813,14 +5292,11 @@ Categories=Office;Graphics;
 
         # Clear previous highlights
         for item in self.search_highlight_items:
-            try:
-                if item.scene() == self.scene:
-                    self.scene.removeItem(item)
-            except RuntimeError:
-                pass
+            self._safe_remove_scene_item(item)
         self.search_highlight_items.clear()
         self.search_matches.clear()
         self.current_search_index = -1
+        self._search_truncated = False
 
         if not self.doc or not self.page_rects:
             self.lbl_search_count.setText("0 / 0")
@@ -3832,8 +5308,11 @@ Categories=Office;Graphics;
         pad_x = 2.0
         pad_y = 1.0
 
-        # 1. Search in base PDF document
+        # 1. Search in base PDF document (capped to prevent UI freezes on 1-letter queries)
         for page_num in range(len(self.doc)):
+            if len(self.search_matches) >= MAX_SEARCH_MATCHES:
+                self._search_truncated = True
+                break
             if page_num >= len(self.page_rects):
                 continue
             rect_info = self.page_rects[page_num]
@@ -3845,7 +5324,13 @@ Categories=Office;Graphics;
                 logger.error(f"Error searching text on page {page_num}: {e}")
                 hits = []
 
+            rot_mat = page.rotation_matrix if page.rotation != 0 else None
             for hit_rect in hits:
+                if len(self.search_matches) >= MAX_SEARCH_MATCHES:
+                    self._search_truncated = True
+                    break
+                if rot_mat is not None:
+                    hit_rect = hit_rect * rot_mat
                 sx = hit_rect.x0 * PDF_ZOOM
                 sy = start_y + hit_rect.y0 * PDF_ZOOM
                 sw = (hit_rect.x1 - hit_rect.x0) * PDF_ZOOM
@@ -3864,13 +5349,16 @@ Categories=Office;Graphics;
         # 2. Search in user-added text items (MovableTextItem)
         query_lower = query.lower()
         for item in self.scene.items():
+            if len(self.search_matches) >= MAX_SEARCH_MATCHES:
+                self._search_truncated = True
+                break
             if isinstance(item, MovableTextItem) and item.isVisible():
                 item_text = item.toPlainText()
                 if query_lower in item_text.lower():
                     item_scene_rect = item.sceneBoundingRect()
                     scene_rect = QRectF(item_scene_rect.x() - pad_x, item_scene_rect.y() - pad_y,
                                         item_scene_rect.width() + 2 * pad_x, item_scene_rect.height() + 2 * pad_y)
-                    page_info = self.get_page_for_y(scene_rect.top())
+                    page_info = self._get_page_for_y_nearest(item_scene_rect.center().y())
                     p_num = page_info['page_num'] if page_info else 0
 
                     highlight_item = SearchHighlightItem(scene_rect, is_active=False)
@@ -3915,7 +5403,8 @@ Categories=Office;Graphics;
 
         self.btn_search_prev.setEnabled(True)
         self.btn_search_next.setEnabled(True)
-        self.lbl_search_count.setText(f"{self.current_search_index + 1} / {total}")
+        suffix = "+" if getattr(self, '_search_truncated', False) else ""
+        self.lbl_search_count.setText(f"{self.current_search_index + 1} / {total}{suffix}")
         self.lbl_search_count.setStyleSheet("color: #61afef; font-weight: bold; margin-left: 4px; margin-right: 4px;")
 
         for i, match in enumerate(self.search_matches):
@@ -3972,10 +5461,12 @@ def parse_startup_args(argv):
 
 
 def schedule_updater_cleanup(cleanup_dir, parent=None, max_attempts=40, initial_delay_ms=1500):
-    """Asynchronously remove temporary updater directory after updater exits."""
+    """Asynchronously remove a validated temporary updater run directory after updater exits."""
     if not cleanup_dir:
         return
-    from PyQt6.QtCore import QTimer
+    if not is_safe_updater_run_dir(cleanup_dir):
+        logger.warning(f"Rejected unsafe --cleanup-updater path: {cleanup_dir}")
+        return
 
     attempts = {"count": 0}
     timer = QTimer(parent)
@@ -3984,6 +5475,10 @@ def schedule_updater_cleanup(cleanup_dir, parent=None, max_attempts=40, initial_
     def _try_cleanup():
         attempts["count"] += 1
         if not os.path.exists(cleanup_dir):
+            timer.stop()
+            return
+        if not is_safe_updater_run_dir(cleanup_dir):
+            logger.warning(f"Aborted cleanup of unsafe updater path: {cleanup_dir}")
             timer.stop()
             return
         shutil.rmtree(cleanup_dir, ignore_errors=True)
@@ -4118,8 +5613,33 @@ def load_app_icon() -> QIcon:
     return QIcon(pixmap)
 
 
+def _strip_outer_double_quotes(path_str: str) -> str:
+    """Strip only matching outer double quotes while preserving legitimate single quotes/apostrophes."""
+    s = path_str.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1]
+    return s
+
+
+def resolve_startup_pdf_path(pos_args):
+    """Resolve positional CLI arguments into a verified existing PDF file path, or None."""
+    if not pos_args:
+        return None
+    candidate = os.path.abspath(_strip_outer_double_quotes(pos_args[0]))
+    if not os.path.isfile(candidate) and len(pos_args) > 1:
+        joined = os.path.abspath(_strip_outer_double_quotes(" ".join(pos_args)))
+        if os.path.isfile(joined):
+            candidate = joined
+    if os.path.isfile(candidate) and candidate.lower().endswith(".pdf"):
+        return candidate
+    return None
+
+
 if __name__ == "__main__":
     startup_args = parse_startup_args(sys.argv)
+    configure_logging(
+        get_safe_log_path("updater_log.txt" if startup_args["mode"] == "updater" else "log.txt")
+    )
 
     if startup_args["mode"] == "updater":
         set_windows_app_user_model_id("FlueschPluesch.MinimalPDFEditor.Updater")
@@ -4144,36 +5664,33 @@ if __name__ == "__main__":
     if startup_args["restore_session"]:
         app.processEvents()
         session_dir = startup_args["restore_session"]
-        restored = restore_editor_session(window, session_dir)
+        restored = False
+        if is_safe_update_session_dir(session_dir):
+            restored = restore_editor_session(window, session_dir)
+        else:
+            logger.warning(f"Rejected unsafe --restore-session path: {session_dir}")
         app.processEvents()
-        if startup_args["update_ack"]:
-            try:
-                ack_tmp = startup_args["update_ack"] + ".tmp"
-                with open(ack_tmp, "w", encoding="utf-8") as ack_f:
-                    ack_f.write("restored" if restored else "failed")
-                os.replace(ack_tmp, startup_args["update_ack"])
-            except OSError as e:
-                logger.error(f"Could not write update ack file: {e}")
-        if restored:
+        ack_path = startup_args["update_ack"]
+        if ack_path:
+            if is_safe_update_ack_path(ack_path):
+                try:
+                    ack_tmp = ack_path + ".tmp"
+                    with open(ack_tmp, "w", encoding="utf-8") as ack_f:
+                        ack_f.write("restored" if restored else "failed")
+                    os.replace(ack_tmp, ack_path)
+                except OSError as e:
+                    logger.error(f"Could not write update ack file: {e}")
+            else:
+                logger.warning(f"Rejected unsafe --update-ack path: {ack_path}")
+        if restored and is_safe_update_session_dir(session_dir):
             shutil.rmtree(session_dir, ignore_errors=True)
     elif startup_args["positional"]:
-        pos_args = startup_args["positional"]
-        # Strip potential wrapping quotes from the argument
-        file_path = pos_args[0].strip('\'"')
-        file_path = os.path.abspath(file_path)
-        
-        # If the path doesn't exist directly, check if it was split by spaces without quotes
-        if not os.path.exists(file_path):
-            joined_path = " ".join(pos_args).strip('\'"')
-            joined_path = os.path.abspath(joined_path)
-            if os.path.exists(joined_path):
-                file_path = joined_path
-        
-        logger.info(f"Startup argument path: {file_path}")
-        if os.path.exists(file_path) and file_path.lower().endswith(".pdf"):
+        file_path = resolve_startup_pdf_path(startup_args["positional"])
+        if file_path:
+            logger.info(f"Startup argument path: {file_path}")
             window.open_pdf_file(file_path)
         else:
-            logger.warning(f"Startup file path not found or invalid: {file_path}")
+            logger.warning(f"Startup file path not found or invalid: {startup_args['positional']}")
 
     if startup_args["cleanup_updater"]:
         schedule_updater_cleanup(startup_args["cleanup_updater"], parent=window)

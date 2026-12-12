@@ -1,4 +1,4 @@
-PyQt6
-PyMuPDF
-pyinstaller
-Pillow
+PyQt6==6.12.1
+PyMuPDF==2.2
+pyinstaller==6.22.3
+Pillow==13.0.0
