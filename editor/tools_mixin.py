@@ -1,8 +1,8 @@
 import math
 import os
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PyQt6.QtCore import QRectF, Qt
+from PyQt6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QColorDialog,
     QFileDialog,
@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
 )
 
-from editor.pixmap_items import MovablePixmapItem
+from editor.pixmap_items import MovablePixmapItem, render_shape_mark_pixmap
 from editor.text_highlight_items import HighlightItem, MovableTextItem
 
 
@@ -30,21 +30,29 @@ class ToolsMixin:
         except RuntimeError:
             pass
 
+    def cancel_in_progress_drag(self):
+        if self.is_drawing or self.current_drawing_path is not None:
+            self._safe_remove_scene_item(self.current_drawing_path)
+            self.current_drawing_path = None
+            self.is_drawing = False
+            self.current_drawing_points = []
+        if self.highlight_drag_start is not None or self.highlight_preview_item is not None:
+            self._safe_remove_scene_item(self.highlight_preview_item)
+            self.highlight_preview_item = None
+            self.highlight_drag_start = None
+
     def cancel_active_tool(self):
         self._safe_remove_scene_item(self.ghost_item)
         self.ghost_item = None
-        self._safe_remove_scene_item(self.highlight_preview_item)
-        self.highlight_preview_item = None
-        self._safe_remove_scene_item(self.current_drawing_path)
-        self.current_drawing_path = None
-        self.is_drawing = False
-        self.current_drawing_points = []
-        self.highlight_drag_start = None
+        self.cancel_in_progress_drag()
         self.current_tool = None
-        if hasattr(self, "floating_menu"):
-            self.floating_menu.hide()
         if hasattr(self, "view") and self.view is not None:
             self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        if hasattr(self, "floating_menu"):
+            if hasattr(self, "show_floating_menu"):
+                self.show_floating_menu()
+            else:
+                self.floating_menu.hide()
 
     def activate_highlight(self):
         if not self.doc:
@@ -55,7 +63,7 @@ class ToolsMixin:
         self.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
         self.view.setFocus()
 
-    def set_tool(self, tool_name):
+    def set_tool(self, tool_name, focus_view=True):
         self.cancel_active_tool()
         self.scene.clearSelection()
         self.current_tool = tool_name
@@ -76,60 +84,8 @@ class ToolsMixin:
             self.ghost_item.setFont(font)
             self.ghost_item.document().setDocumentMargin(0)
             self.ghost_item.setDefaultTextColor(Qt.GlobalColor.black)
-        elif tool_name == "check":
-            pixmap = QPixmap(30, 30)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.mark_color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 15, 12, 25)
-            painter.drawLine(12, 25, 28, 5)
-            painter.end()
-            self.ghost_item = QGraphicsPixmapItem(pixmap)
-        elif tool_name == "cross":
-            pixmap = QPixmap(30, 30)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.mark_color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 5, 25, 25)
-            painter.drawLine(25, 5, 5, 25)
-            painter.end()
-            self.ghost_item = QGraphicsPixmapItem(pixmap)
-        elif tool_name in ["rect", "circle", "triangle"]:
-            pixmap = QPixmap(60, 60)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.mark_color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-            if self.shape_filled:
-                painter.setBrush(self.mark_color)
-            else:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-
-            if tool_name == "rect":
-                painter.drawRect(5, 5, 50, 50)
-            elif tool_name == "circle":
-                painter.drawEllipse(5, 5, 50, 50)
-            elif tool_name == "triangle":
-                poly = QPolygonF([QPointF(30, 5), QPointF(55, 55), QPointF(5, 55)])
-                painter.drawPolygon(poly)
-
-            painter.end()
-            self.ghost_item = QGraphicsPixmapItem(pixmap)
-        elif tool_name == "line":
-            pixmap = QPixmap(60, 60)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.mark_color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 30, 55, 30)
-            painter.end()
+        elif tool_name in ("check", "cross", "rect", "circle", "triangle", "line"):
+            pixmap, _ = render_shape_mark_pixmap(tool_name, self.mark_color, bw, filled=self.shape_filled)
             self.ghost_item = QGraphicsPixmapItem(pixmap)
         elif tool_name == "image":
             self.ghost_item = QGraphicsTextItem("🖼️")
@@ -164,7 +120,8 @@ class ToolsMixin:
                     scene_pos.x() - (rect.width() * scale) / 2,
                     scene_pos.y() - (rect.height() * scale) / 2,
                 )
-        self.view.setFocus()
+        if focus_view:
+            self.view.setFocus()
 
     def apply_tool(self, pos):
         tool = self.current_tool
@@ -172,7 +129,7 @@ class ToolsMixin:
         self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
 
         if self.ghost_item:
-            self.scene.removeItem(self.ghost_item)
+            self._safe_remove_scene_item(self.ghost_item)
             self.ghost_item = None
 
         scale = self.last_scales.get(tool, 1.0)
@@ -197,91 +154,15 @@ class ToolsMixin:
                 item.setPos(pos.x(), pos.y())
                 self.scene.addItem(item)
                 added_item = item
-        elif tool == "check":
-            pixmap = QPixmap(30, 30)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.mark_color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 15, 12, 25)
-            painter.drawLine(12, 25, 28, 5)
-            painter.end()
-
-            self.save_to_history()
-            item = MovablePixmapItem(pixmap, item_type="check")
-            item.color = self.mark_color
-            item.border_width = bw
-            item.setScale(scale)
-            rect = item.boundingRect()
-            item.setPos(pos.x() - (rect.width() * scale) / 2, pos.y() - (rect.height() * scale) / 2)
-            self.scene.addItem(item)
-            added_item = item
-        elif tool == "cross":
-            pixmap = QPixmap(30, 30)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.mark_color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 5, 25, 25)
-            painter.drawLine(25, 5, 5, 25)
-            painter.end()
-
-            self.save_to_history()
-            item = MovablePixmapItem(pixmap, item_type="cross")
-            item.color = self.mark_color
-            item.border_width = bw
-            item.setScale(scale)
-            rect = item.boundingRect()
-            item.setPos(pos.x() - (rect.width() * scale) / 2, pos.y() - (rect.height() * scale) / 2)
-            self.scene.addItem(item)
-            added_item = item
-        elif tool in ["rect", "circle", "triangle"]:
-            pixmap = QPixmap(60, 60)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.mark_color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-            if self.shape_filled:
-                painter.setBrush(self.mark_color)
-            else:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-
-            if tool == "rect":
-                painter.drawRect(5, 5, 50, 50)
-            elif tool == "circle":
-                painter.drawEllipse(5, 5, 50, 50)
-            elif tool == "triangle":
-                poly = QPolygonF([QPointF(30, 5), QPointF(55, 55), QPointF(5, 55)])
-                painter.drawPolygon(poly)
-
-            painter.end()
+        elif tool in ("check", "cross", "rect", "circle", "triangle", "line"):
+            pixmap, margin = render_shape_mark_pixmap(tool, self.mark_color, bw, filled=self.shape_filled)
             self.save_to_history()
             item = MovablePixmapItem(pixmap, item_type=tool)
             item.color = self.mark_color
             item.border_width = bw
-            item.filled = self.shape_filled
-            item.setScale(scale)
-            rect = item.boundingRect()
-            item.setPos(pos.x() - (rect.width() * scale) / 2, pos.y() - (rect.height() * scale) / 2)
-            self.scene.addItem(item)
-            added_item = item
-        elif tool == "line":
-            pixmap = QPixmap(60, 60)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.mark_color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 30, 55, 30)
-            painter.end()
-            self.save_to_history()
-            item = MovablePixmapItem(pixmap, item_type=tool)
-            item.color = self.mark_color
-            item.border_width = bw
+            item.draw_margin = margin
+            if tool in ("rect", "circle", "triangle"):
+                item.filled = self.shape_filled
             item.setScale(scale)
             rect = item.boundingRect()
             item.setPos(pos.x() - (rect.width() * scale) / 2, pos.y() - (rect.height() * scale) / 2)
@@ -368,6 +249,8 @@ class ToolsMixin:
         self.set_tool("brush")
 
     def start_drawing(self, pos):
+        self._safe_remove_scene_item(self.current_drawing_path)
+        self.current_drawing_path = None
         self.is_drawing = True
         self.current_drawing_points = [pos]
         self.current_drawing_path = QGraphicsPathItem()
@@ -395,16 +278,22 @@ class ToolsMixin:
     def finish_drawing(self):
         self.is_drawing = False
         if not self.current_drawing_path:
+            self.current_drawing_points = []
             return
 
         path = self.current_drawing_path.path()
         self._safe_remove_scene_item(self.current_drawing_path)
         self.current_drawing_path = None
 
-        if len(self.current_drawing_points) < 2:
+        points = list(self.current_drawing_points)
+        self.current_drawing_points = []
+        if len(points) < 2:
             return
 
         rect = path.boundingRect()
+        if rect.width() <= 0.0 and rect.height() <= 0.0:
+            return
+
         bw = self.shape_border_width
         pad = bw + 2
 
@@ -427,7 +316,7 @@ class ToolsMixin:
 
         translated_path = QPainterPath()
         local_points = []
-        for i, pt in enumerate(self.current_drawing_points):
+        for i, pt in enumerate(points):
             lx = pt.x() - rect.x() + pad
             ly = pt.y() - rect.y() + pad
             local_points.append((lx, ly))
@@ -445,16 +334,18 @@ class ToolsMixin:
         item.border_width = bw
         item.drawing_points = local_points
         item.setPos(rect.x() - pad, rect.y() - pad)
+        self.current_tool = None
+        self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+
         self.scene.addItem(item)
         self.scene.clearSelection()
         item.setSelected(True)
         self.bring_to_front(item)
 
-        self.current_tool = None
-        self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
-
     # ---------- Highlight draw helpers ----------
     def start_highlight(self, scene_pos):
+        self._safe_remove_scene_item(self.highlight_preview_item)
+        self.highlight_preview_item = None
         self.highlight_drag_start = scene_pos
         preview_color = QColor(self.highlight_color)
         preview_color.setAlpha(60)
@@ -463,7 +354,7 @@ class ToolsMixin:
         pen_color = QColor(self.highlight_color)
         pen_color.setAlpha(140)
         self.highlight_preview_item.setPen(QPen(pen_color, 1, Qt.PenStyle.DashLine))
-        self.highlight_preview_item.setZValue(0.5)
+        self.highlight_preview_item.setZValue(10000.0)
         self.scene.addItem(self.highlight_preview_item)
 
     def update_highlight_preview(self, scene_pos):
@@ -485,7 +376,7 @@ class ToolsMixin:
         self.highlight_drag_start = None
 
         if self.highlight_preview_item:
-            self.scene.removeItem(self.highlight_preview_item)
+            self._safe_remove_scene_item(self.highlight_preview_item)
             self.highlight_preview_item = None
 
         x = min(start.x(), scene_pos.x())
@@ -533,9 +424,18 @@ class ToolsMixin:
             self.settings.setValue("last_img_dir", os.path.dirname(file_path))
             pixmap = QPixmap(file_path)
             if not pixmap.isNull():
-                pixmap.save(self.signature_path)
-                self.settings.setValue("signature_path", self.signature_path)
-                QMessageBox.information(self, "Success", "Signature image updated successfully.")
+                sig_dir = os.path.dirname(os.path.abspath(self.signature_path))
+                if sig_dir:
+                    try:
+                        os.makedirs(sig_dir, exist_ok=True)
+                    except OSError:
+                        QMessageBox.warning(self, "Error", "Failed to save signature image.")
+                        return
+                if pixmap.save(self.signature_path, "PNG"):
+                    self.settings.setValue("signature_path", self.signature_path)
+                    QMessageBox.information(self, "Success", "Signature image updated successfully.")
+                else:
+                    QMessageBox.warning(self, "Error", "Failed to save signature image.")
             else:
                 QMessageBox.warning(self, "Error", "Failed to load signature image.")
 

@@ -200,9 +200,9 @@ class EditorUISetupMixin:
         # Central widget and layout
         self.central_widget = QWidget()
         self.setCentralWidget(self.central_widget)
-        self.layout = QVBoxLayout(self.central_widget)
-        self.layout.setContentsMargins(0, 0, 0, 0)
-        self.layout.setSpacing(0)
+        self.main_layout = QVBoxLayout(self.central_widget)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
 
         # Global Dark Theme
         self.setStyleSheet(EDITOR_DARK_STYLESHEET)
@@ -218,13 +218,19 @@ class EditorUISetupMixin:
             for btn in tb.findChildren(QPushButton):
                 btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
+        # Ensure Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z undo/redo canvas edits even when a toolbar spinbox has focus
+        for sb in (self.spin_spacing, self.spin_border, self.spin_rotation):
+            sb.installEventFilter(self)
+            if sb.lineEdit() is not None:
+                sb.lineEdit().installEventFilter(self)
+
         # Graphics View
         self.scene = QGraphicsScene()
         self.scene.selectionChanged.connect(self.on_selection_changed)
         self.view = PDFGraphicsView(self.scene, self)
         self.view.verticalScrollBar().valueChanged.connect(self.on_scroll_changed)
         self.view.horizontalScrollBar().valueChanged.connect(self.on_scroll_changed)
-        self.layout.addWidget(self.view)
+        self.main_layout.addWidget(self.view)
 
         self.floating_menu = FloatingMenu(self)
 
@@ -355,6 +361,9 @@ class EditorUISetupMixin:
         self.combo_font.setFixedWidth(150)
         self.combo_font.setFont(QFont("Courier New", 11))
         self.combo_font.currentTextChanged.connect(self.update_font_family)
+        self.combo_font.activated.connect(
+            lambda _idx: self.view.setFocus() if hasattr(self, "view") and self.view is not None else None
+        )
         self.toolbar2.addWidget(self.combo_font)
 
         self.btn_bold = QPushButton("B")

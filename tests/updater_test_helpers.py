@@ -91,15 +91,13 @@ class _LocalTestServer:
             self.server.server_close()
 
 
-_QAPP = None
-
-
 def _get_qapp():
-    global _QAPP
-    if _QAPP is None:
-        _QAPP = QApplication.instance() or QApplication([])
+    app = _env_isolation.get_shared_qapp()
     _env_isolation.configure_isolated_qsettings()
-    return _QAPP
+    return app
+
+
+_destroy_widget = _env_isolation.destroy_qt_widget
 
 
 def _process_events_until(predicate, timeout=10.0, interval=0.02):

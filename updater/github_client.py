@@ -2,6 +2,7 @@ import http.client
 import json
 import logging
 import os
+import posixpath
 import re
 import urllib.error
 import urllib.parse
@@ -14,6 +15,7 @@ from PyQt6.QtGui import QDesktopServices
 
 from updater.constants import (
     ALLOWED_GITHUB_HOSTS,
+    GITHUB_CDN_HOSTS,
     GITHUB_LATEST_RELEASE_API,
     GITHUB_RELEASES_URL,
     GITHUB_REPO_NAME,
@@ -120,37 +122,61 @@ def format_bytes(num_bytes: Optional[int]) -> str:
     return f"{value:.1f} GB"
 
 
-def is_safe_github_url(url: Optional[str], allow_insecure_local: bool = False) -> bool:
+def is_safe_github_url(
+    url: Optional[str],
+    allow_insecure_local: bool = False,
+    allow_cdn_hosts: bool = False,
+) -> bool:
     if not url or not isinstance(url, str):
         return False
-    cleaned = url.strip()
-    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+    if any(ord(ch) <= 32 or ord(ch) == 127 or ch.isspace() or ch in "\"'<>\\" for ch in url):
         return False
     try:
-        parsed = urllib.parse.urlparse(cleaned)
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
     except Exception:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
         return False
     host = (parsed.hostname or "").lower()
     if allow_insecure_local and parsed.scheme == "http" and host in ("127.0.0.1", "localhost"):
         return True
     if parsed.scheme != "https":
         return False
+    if port not in (None, 443):
+        return False
     if host not in ALLOWED_GITHUB_HOSTS:
         return False
+    if host in GITHUB_CDN_HOSTS and not allow_cdn_hosts:
+        return False
 
-    path = parsed.path or ""
-    if ".." in path.split("/"):
+    raw_path = parsed.path or ""
+    decoded_path = raw_path
+    for _ in range(4):
+        nxt = urllib.parse.unquote(decoded_path)
+        if nxt == decoded_path:
+            break
+        decoded_path = nxt
+    if "\\" in decoded_path or "\x00" in decoded_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path):
+        return False
+    if ".." in raw_path.split("/") or ".." in decoded_path.split("/"):
         return False
 
     if host in ("github.com", "www.github.com"):
         expected_repo = f"/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}".lower()
-        path_lower = path.lower()
-        return path_lower == expected_repo or path_lower.startswith(expected_repo + "/")
+        for candidate in (raw_path, decoded_path, posixpath.normpath(decoded_path or "/")):
+            cand_lower = candidate.lower()
+            if not (cand_lower == expected_repo or cand_lower.startswith(expected_repo + "/")):
+                return False
+        return True
 
     if host == "api.github.com":
         expected_api = f"/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}".lower()
-        path_lower = path.lower()
-        return path_lower == expected_api or path_lower.startswith(expected_api + "/")
+        for candidate in (raw_path, decoded_path, posixpath.normpath(decoded_path or "/")):
+            cand_lower = candidate.lower()
+            if not (cand_lower == expected_api or cand_lower.startswith(expected_api + "/")):
+                return False
+        return True
 
     return True
 
@@ -177,14 +203,19 @@ def open_url_in_browser(url: str) -> bool:
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Validate every redirect hop BEFORE following it (HTTPS + strict GitHub host allowlist)."""
 
-    def __init__(self, allow_insecure_local: bool = False):
+    def __init__(self, allow_insecure_local: bool = False, allow_cdn_hosts: bool = True):
         super().__init__()
         self.allow_insecure_local = allow_insecure_local
+        self.allow_cdn_hosts = allow_cdn_hosts
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         safe_url_fn = resolve_facade_attr("is_safe_github_url", is_safe_github_url)
-        if not safe_url_fn(resolved, allow_insecure_local=self.allow_insecure_local):
+        if not safe_url_fn(
+            resolved,
+            allow_insecure_local=self.allow_insecure_local,
+            allow_cdn_hosts=self.allow_cdn_hosts,
+        ):
             raise UpdateStepError(1, f"Blocked insecure redirect to: {resolved}")
         return super().redirect_request(req, fp, code, msg, headers, resolved)
 
@@ -199,7 +230,7 @@ def _parse_sha256_text(text: str, asset_name: Optional[str] = None) -> Optional[
     target_lower = os.path.basename(asset_name).lower() if asset_name else None
     all_hashes = []
     for raw_line in text.splitlines():
-        line = raw_line.strip()
+        line = raw_line.lstrip("\ufeff").strip()
         if not line or line.startswith("#"):
             continue
         m = re.match(r"^(?:sha256:)?([0-9a-fA-F]{64})(?:[\s*]+(.+))?$", line)
@@ -230,20 +261,23 @@ def _fetch_companion_sha256(
         checksum_url,
         headers={"User-Agent": "MinimalPDFEditor-Updater"},
     )
+    redirect_cls = resolve_facade_attr("_SafeRedirectHandler", _SafeRedirectHandler)
     opener = urllib.request.build_opener(
-        _SafeRedirectHandler(allow_insecure_local=allow_insecure_local)
+        redirect_cls(allow_insecure_local=allow_insecure_local, allow_cdn_hosts=True)
     )
     try:
         with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl()
             if final_url and not safe_url_fn(
-                final_url, allow_insecure_local=allow_insecure_local
+                final_url,
+                allow_insecure_local=allow_insecure_local,
+                allow_cdn_hosts=True,
             ):
                 return None
             raw = resp.read(MAX_CHECKSUM_RESPONSE_BYTES + 1)
             if len(raw) > MAX_CHECKSUM_RESPONSE_BYTES:
                 return None
-            text = raw.decode("utf-8", errors="replace")
+            text = raw.decode("utf-8-sig", errors="replace")
             return _parse_sha256_text(text, asset_name=asset_name)
     except Exception as e:
         logger.warning(f"Could not fetch companion SHA-256 checksum from {checksum_url}: {e}")
@@ -326,8 +360,9 @@ def select_windows_exe_asset(assets: list, allow_insecure_local: bool = False) -
         # Only fall back to clearly named Minimal_PDF_Editor Windows x64/generic executables
         for c in candidates:
             low = c["name"].lower()
+            normalized_arch = low.replace("x86_64", "amd64").replace("x86-64", "amd64")
             if low.startswith("minimal_pdf_editor") and not any(
-                tok in low for tok in _DISALLOWED_FALLBACK_EXE_TOKENS
+                tok in normalized_arch for tok in _DISALLOWED_FALLBACK_EXE_TOKENS
             ):
                 chosen = c
                 break
@@ -336,7 +371,8 @@ def select_windows_exe_asset(assets: list, allow_insecure_local: bool = False) -
         return None
 
     if chosen["sha256"] is None:
-        chosen["sha256_url"] = _find_companion_checksum_url(
+        find_chk_fn = resolve_facade_attr("_find_companion_checksum_url", _find_companion_checksum_url)
+        chosen["sha256_url"] = find_chk_fn(
             assets, chosen["name"], allow_insecure_local=allow_insecure_local
         )
     else:
@@ -361,8 +397,9 @@ def fetch_latest_release(
             "User-Agent": f"MinimalPDFEditor/{current_version or 'unknown'}",
         },
     )
+    redirect_cls = resolve_facade_attr("_SafeRedirectHandler", _SafeRedirectHandler)
     opener = urllib.request.build_opener(
-        _SafeRedirectHandler(allow_insecure_local=allow_insecure_local)
+        redirect_cls(allow_insecure_local=allow_insecure_local, allow_cdn_hosts=False)
     )
     try:
         with opener.open(req, timeout=timeout) as resp:

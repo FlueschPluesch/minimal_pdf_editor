@@ -1,10 +1,11 @@
 import base64
 import json
 import logging
+import math
 
 import pymupdf as fitz
-from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QImage, QPixmap, QTransform
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRect, QRectF, Qt
+from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
 from PyQt6.QtWidgets import QMessageBox
 
 from editor.constants import PDF_ZOOM
@@ -276,6 +277,108 @@ class StateHistoryMixin:
                 raise
             return False
 
+    @staticmethod
+    def _composite_smask_qimage(base_pix, mask_pix) -> QImage:
+        """Composite a PDF base Pixmap with its /SMask or 1-bit /Mask Pixmap, supporting mismatched dimensions (ISO 32000-1 §11.6.5.3 / §8.9.6.3)."""
+        if base_pix.colorspace is None:
+            raise ValueError("Cannot composite /SMask onto a NULL-colorspace stencil pixmap")
+        if base_pix.alpha and base_pix.colorspace is not None:
+            base_pix = fitz.Pixmap(base_pix, 0)
+        if base_pix.colorspace.name != "DeviceRGB" or base_pix.colorspace.n != 3:
+            base_pix = fitz.Pixmap(fitz.csRGB, base_pix)
+        if mask_pix.alpha and mask_pix.colorspace is not None:
+            mask_pix = fitz.Pixmap(mask_pix, 0)
+        if mask_pix.colorspace is not None and (
+            mask_pix.colorspace.name != "DeviceGray" or mask_pix.colorspace.n != 1
+        ):
+            mask_pix = fitz.Pixmap(fitz.csGRAY, mask_pix)
+
+        if mask_pix.width == base_pix.width and mask_pix.height == base_pix.height:
+            fitz_pix = fitz.Pixmap(base_pix, mask_pix)
+            return QImage(
+                fitz_pix.samples,
+                fitz_pix.width,
+                fitz_pix.height,
+                fitz_pix.stride,
+                QImage.Format.Format_RGBA8888_Premultiplied,
+            ).copy()
+
+        base_qimg = QImage(
+            base_pix.samples,
+            base_pix.width,
+            base_pix.height,
+            base_pix.stride,
+            QImage.Format.Format_RGB888,
+        ).convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        alpha_qimg = QImage(
+            mask_pix.samples,
+            mask_pix.width,
+            mask_pix.height,
+            mask_pix.stride,
+            QImage.Format.Format_Alpha8,
+        ).copy()
+        painter = QPainter(base_qimg)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        painter.drawImage(QRect(0, 0, base_pix.width, base_pix.height), alpha_qimg)
+        painter.end()
+        return base_qimg
+
+    @staticmethod
+    def _should_bypass_extract_image(pdf_doc, xref: int) -> bool:
+        """Return True if raw extract_image() could drop PDF-level /Mask, /Decode, or non-DeviceRGB/Gray /ColorSpace."""
+        try:
+            mask_type, _ = pdf_doc.xref_get_key(xref, "Mask")
+            if mask_type != "null":
+                return True
+            dec_type, _ = pdf_doc.xref_get_key(xref, "Decode")
+            if dec_type != "null":
+                return True
+            cs_type, cs_val = pdf_doc.xref_get_key(xref, "ColorSpace")
+            if cs_type == "xref":
+                cs_obj = pdf_doc.xref_object(int(str(cs_val).split()[0]), compressed=True)
+                cs_name = (cs_obj or "").strip()
+            elif cs_type == "name":
+                cs_name = str(cs_val).strip()
+            else:
+                return True
+            if cs_name not in ("/DeviceRGB", "/DeviceGray"):
+                return True
+        except Exception:
+            return True
+        return False
+
+    @staticmethod
+    def _orient_image_pixmap_for_placement(base_pixmap: QPixmap, img_mat, rot_mat) -> QPixmap:
+        """Apply combined PDF image CTM and page rotation transform to an extracted image pixmap."""
+        vis_mat = img_mat * rot_mat if rot_mat is not None else img_mat
+        len_x = math.hypot(vis_mat.a, vis_mat.b)
+        len_y = math.hypot(vis_mat.c, vis_mat.d)
+        if len_x <= 1e-6 or len_y <= 1e-6:
+            return QPixmap(base_pixmap)
+
+        ux, uy = vis_mat.a / len_x, vis_mat.b / len_x
+        vx, vy = vis_mat.c / len_y, vis_mat.d / len_y
+        if abs(ux - 1.0) < 1e-3 and abs(uy) < 1e-3 and abs(vx) < 1e-3 and abs(vy - 1.0) < 1e-3:
+            return QPixmap(base_pixmap)
+
+        axis_aligned = (abs(ux) < 1e-3 or abs(uy) < 1e-3) and (abs(vx) < 1e-3 or abs(vy) < 1e-3)
+        if axis_aligned:
+            orient_tf = QTransform(ux, uy, vx, vy, 0.0, 0.0)
+        else:
+            bw = max(1.0, float(base_pixmap.width()))
+            bh = max(1.0, float(base_pixmap.height()))
+            scale_ref = max(len_x / bw, len_y / bh, 1e-6)
+            orient_tf = QTransform(
+                (vis_mat.a / bw) / scale_ref,
+                (vis_mat.b / bw) / scale_ref,
+                (vis_mat.c / bh) / scale_ref,
+                (vis_mat.d / bh) / scale_ref,
+                0.0,
+                0.0,
+            )
+        return base_pixmap.transformed(orient_tf, Qt.TransformationMode.SmoothTransformation)
+
     def edit_pdf(self):
         if not self.doc:
             return
@@ -291,182 +394,314 @@ class StateHistoryMixin:
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        self.save_to_history()
         dpi_y = float(self.logicalDpiY()) if hasattr(self, "logicalDpiY") and self.logicalDpiY() > 0 else 96.0
         text_scale_factor = PDF_ZOOM / (dpi_y / 72.0)
 
-        with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
-            for page_num in range(len(temp_doc)):
-                if page_num >= len(self.page_rects):
-                    continue
-                page = temp_doc[page_num]
-                rect_info = self.page_rects[page_num]
-                start_y = rect_info["start_y"]
-                page_rot = page.rotation % 360
-                rot_mat = page.rotation_matrix if page_rot != 0 else None
-
-                # Extract texts
-                text_data = page.get_text("dict")
-                for block in text_data.get("blocks", []):
-                    if block.get("type") == 0:  # Text block
-                        for line in block.get("lines", []):
-                            for span in line.get("spans", []):
-                                text = span.get("text", "").strip()
-                                if not text:
-                                    continue
-
-                                raw_bbox = fitz.Rect(span["bbox"])
-                                vis_bbox = raw_bbox * rot_mat if rot_mat is not None else raw_bbox
-                                font_size = span["size"]
-                                color_int = span["color"]
-
-                                b = color_int & 255
-                                g = (color_int >> 8) & 255
-                                r = (color_int >> 16) & 255
-
-                                page.add_redact_annot(raw_bbox, cross_out=False, fill=None)
-
-                                item = MovableTextItem(text, font_size=font_size)
-                                item.setDefaultTextColor(QColor(r, g, b))
-
-                                scene_x = vis_bbox.x0 * PDF_ZOOM
-                                scene_y = start_y + vis_bbox.y0 * PDF_ZOOM
-                                item.setPos(scene_x, scene_y)
-
-                                item.setScale(text_scale_factor)
-                                self.z_general += 0.01
-                                item.setZValue(self.z_general)
-                                self.scene.addItem(item)
-
-                # Extract images (handle all placements of each xref + fallback via fitz.Pixmap)
-                seen_xrefs = set()
-                for img_info in page.get_images(full=True):
-                    xref = img_info[0]
-                    if xref in seen_xrefs:
+        extracted_texts = []
+        extracted_images = []
+        extracted_vectors = []
+        try:
+            with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+                for page_num in range(len(temp_doc)):
+                    if page_num >= len(self.page_rects):
                         continue
-                    seen_xrefs.add(xref)
-                    rects = page.get_image_rects(xref)
-                    if not rects:
-                        continue
+                    page = temp_doc[page_num]
+                    rect_info = self.page_rects[page_num]
+                    start_y = rect_info["start_y"]
+                    page_rot = page.rotation % 360
+                    rot_mat = page.rotation_matrix if page_rot != 0 else None
 
-                    qimg = QImage()
-                    loaded = False
-                    try:
-                        base_image = temp_doc.extract_image(xref)
-                    except Exception:
-                        base_image = None
-                    if base_image and base_image.get("image"):
-                        ba = QByteArray(base_image["image"])
-                        loaded = qimg.loadFromData(ba)
+                    # Extract texts (preserving visual orientation from line["dir"] + page rotation)
+                    text_data = page.get_text("dict")
+                    for block in text_data.get("blocks", []):
+                        if block.get("type") == 0:  # Text block
+                            for line in block.get("lines", []):
+                                line_dir = line.get("dir", (1.0, 0.0))
+                                dx, dy = float(line_dir[0]), float(line_dir[1])
+                                if rot_mat is not None:
+                                    vdx = dx * rot_mat.a + dy * rot_mat.c
+                                    vdy = dx * rot_mat.b + dy * rot_mat.d
+                                else:
+                                    vdx, vdy = dx, dy
+                                angle = (
+                                    math.degrees(math.atan2(vdy, vdx))
+                                    if (abs(vdx) > 1e-6 or abs(vdy) > 1e-6)
+                                    else 0.0
+                                )
+                                if abs(angle) < 0.5 or abs(abs(angle) - 360.0) < 0.5:
+                                    angle = 0.0
 
-                    if not loaded or qimg.isNull():
-                        try:
-                            fitz_pix = fitz.Pixmap(temp_doc, xref)
-                            if (
-                                fitz_pix.n - fitz_pix.alpha not in (3,)
-                                or fitz_pix.colorspace is None
-                                or fitz_pix.colorspace.n != 3
-                            ):
-                                fitz_pix = fitz.Pixmap(fitz.csRGB, fitz_pix)
-                            fmt = QImage.Format.Format_RGBA8888 if fitz_pix.alpha else QImage.Format.Format_RGB888
-                            qimg = QImage(
-                                fitz_pix.samples, fitz_pix.width, fitz_pix.height, fitz_pix.stride, fmt
-                            ).copy()
-                        except Exception as img_err:
-                            logger.warning(f"Skipping unsupported PDF image xref {xref}: {img_err}")
+                                for span in line.get("spans", []):
+                                    text = span.get("text", "").strip()
+                                    if not text:
+                                        continue
+
+                                    raw_bbox = fitz.Rect(span["bbox"])
+                                    vis_bbox = raw_bbox * rot_mat if rot_mat is not None else raw_bbox
+                                    font_size = span["size"]
+                                    color_int = span["color"]
+
+                                    b = color_int & 255
+                                    g = (color_int >> 8) & 255
+                                    r = (color_int >> 16) & 255
+
+                                    page.add_redact_annot(raw_bbox, cross_out=False, fill=None)
+
+                                    item = MovableTextItem(text, font_size=font_size)
+                                    item.setDefaultTextColor(QColor(r, g, b))
+                                    item.setScale(text_scale_factor)
+
+                                    if angle != 0.0:
+                                        item.setTransformOriginPoint(item.boundingRect().center())
+                                        item.setRotation(angle)
+                                        target_cx = (vis_bbox.x0 + vis_bbox.x1) * 0.5 * PDF_ZOOM
+                                        target_cy = start_y + (vis_bbox.y0 + vis_bbox.y1) * 0.5 * PDF_ZOOM
+                                        cur_center = item.mapToScene(item.boundingRect().center())
+                                        item.setPos(target_cx - cur_center.x(), target_cy - cur_center.y())
+                                    else:
+                                        scene_x = vis_bbox.x0 * PDF_ZOOM
+                                        scene_y = start_y + vis_bbox.y0 * PDF_ZOOM
+                                        item.setPos(scene_x, scene_y)
+
+                                    extracted_texts.append(item)
+
+                    # Extract images (handle all placements with per-placement CTM transform, /SMask alpha compositing, + fallback)
+                    seen_xrefs = set()
+                    for img_info in page.get_images(full=True):
+                        xref = img_info[0]
+                        smask = img_info[1] if len(img_info) > 1 else 0
+                        if xref in seen_xrefs:
+                            continue
+                        seen_xrefs.add(xref)
+                        placements = page.get_image_rects(xref, transform=True)
+                        if not placements:
                             continue
 
-                    base_pixmap = QPixmap.fromImage(qimg)
-                    if base_pixmap.isNull() or base_pixmap.width() <= 0 or base_pixmap.height() <= 0:
-                        continue
-                    if page_rot != 0:
-                        base_pixmap = base_pixmap.transformed(
-                            QTransform().rotate(page_rot),
-                            Qt.TransformationMode.SmoothTransformation,
-                        )
+                        is_stencil_mask = False
+                        try:
+                            im_type, im_val = temp_doc.xref_get_key(xref, "ImageMask")
+                            if im_type == "xref":
+                                im_val = temp_doc.xref_object(int(str(im_val).split()[0]), compressed=True)
+                            is_stencil_mask = str(im_val).strip().lower() == "true"
+                        except Exception:
+                            is_stencil_mask = False
+
+                        if is_stencil_mask:
+                            clip_mat = fitz.Matrix(PDF_ZOOM, PDF_ZOOM)
+                            for raw_bbox, _img_mat in placements:
+                                raw_rect = fitz.Rect(raw_bbox)
+                                vis_bbox = raw_rect * rot_mat if rot_mat is not None else raw_rect
+                                clip_rect = vis_bbox & page.rect
+                                if clip_rect.is_empty or clip_rect.width <= 0 or clip_rect.height <= 0:
+                                    continue
+                                try:
+                                    pix = page.get_pixmap(matrix=clip_mat, clip=clip_rect, alpha=True, annots=False)
+                                    if pix.width <= 0 or pix.height <= 0:
+                                        continue
+                                    qimg = QImage(
+                                        pix.samples,
+                                        pix.width,
+                                        pix.height,
+                                        pix.stride,
+                                        QImage.Format.Format_RGBA8888_Premultiplied
+                                        if pix.alpha
+                                        else QImage.Format.Format_RGB888,
+                                    ).copy()
+                                    placed_pm = QPixmap.fromImage(qimg)
+                                except Exception as mask_err:
+                                    logger.warning(f"Skipping unsupported stencil mask xref {xref}: {mask_err}")
+                                    continue
+                                if placed_pm.isNull() or placed_pm.width() <= 0 or placed_pm.height() <= 0:
+                                    continue
+                                page.add_redact_annot(raw_rect, cross_out=False, fill=None)
+                                item = MovablePixmapItem(placed_pm, item_type="image")
+                                item.setPos(clip_rect.x0 * PDF_ZOOM, start_y + clip_rect.y0 * PDF_ZOOM)
+                                item.setScaleXY(
+                                    clip_rect.width * PDF_ZOOM / placed_pm.width(),
+                                    clip_rect.height * PDF_ZOOM / placed_pm.height(),
+                                )
+                                extracted_images.append(item)
+                            continue
+
+                        qimg = QImage()
+                        loaded = False
+                        if smask and smask > 0:
+                            try:
+                                base_pix = fitz.Pixmap(temp_doc, xref)
+                                mask_pix = fitz.Pixmap(temp_doc, smask)
+                                qimg = self._composite_smask_qimage(base_pix, mask_pix)
+                                loaded = not qimg.isNull()
+                            except Exception as smask_err:
+                                logger.debug(f"SMask composite failed for xref {xref} (smask {smask}): {smask_err}")
+
+                        if (not loaded or qimg.isNull()) and not self._should_bypass_extract_image(temp_doc, xref):
+                            try:
+                                base_image = temp_doc.extract_image(xref)
+                            except Exception:
+                                base_image = None
+                            if base_image and base_image.get("image"):
+                                ba = QByteArray(base_image["image"])
+                                loaded = qimg.loadFromData(ba)
+
+                        if not loaded or qimg.isNull():
+                            try:
+                                fitz_pix = fitz.Pixmap(temp_doc, xref)
+                                if fitz_pix.colorspace is None:
+                                    if fitz_pix.alpha and fitz_pix.n == 1:
+                                        qimg = QImage(
+                                            fitz_pix.width,
+                                            fitz_pix.height,
+                                            QImage.Format.Format_ARGB32_Premultiplied,
+                                        )
+                                        qimg.fill(Qt.GlobalColor.black)
+                                        alpha_qimg = QImage(
+                                            fitz_pix.samples,
+                                            fitz_pix.width,
+                                            fitz_pix.height,
+                                            fitz_pix.stride,
+                                            QImage.Format.Format_Alpha8,
+                                        ).copy()
+                                        painter = QPainter(qimg)
+                                        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                                        painter.drawImage(0, 0, alpha_qimg)
+                                        painter.end()
+                                    else:
+                                        raise ValueError("Unsupported NULL-colorspace image pixmap")
+                                else:
+                                    if (
+                                        fitz_pix.colorspace.name != "DeviceRGB"
+                                        or fitz_pix.n - fitz_pix.alpha != 3
+                                        or fitz_pix.colorspace.n != 3
+                                    ):
+                                        fitz_pix = fitz.Pixmap(fitz.csRGB, fitz_pix)
+                                    fmt = (
+                                        QImage.Format.Format_RGBA8888_Premultiplied
+                                        if fitz_pix.alpha
+                                        else QImage.Format.Format_RGB888
+                                    )
+                                    qimg = QImage(
+                                        fitz_pix.samples, fitz_pix.width, fitz_pix.height, fitz_pix.stride, fmt
+                                    ).copy()
+                            except Exception as img_err:
+                                logger.warning(f"Skipping unsupported PDF image xref {xref}: {img_err}")
+                                continue
+
+                        base_pixmap = QPixmap.fromImage(qimg)
                         if base_pixmap.isNull() or base_pixmap.width() <= 0 or base_pixmap.height() <= 0:
                             continue
 
-                    for raw_bbox in rects:
-                        raw_rect = fitz.Rect(raw_bbox)
-                        vis_bbox = raw_rect * rot_mat if rot_mat is not None else raw_rect
-                        if vis_bbox.width <= 0 or vis_bbox.height <= 0:
-                            continue
-                        page.add_redact_annot(raw_rect, cross_out=False, fill=None)
-                        item = MovablePixmapItem(QPixmap(base_pixmap), item_type="image")
+                        for raw_bbox, img_mat in placements:
+                            raw_rect = fitz.Rect(raw_bbox)
+                            vis_bbox = raw_rect * rot_mat if rot_mat is not None else raw_rect
+                            if vis_bbox.width <= 0 or vis_bbox.height <= 0:
+                                continue
+                            placed_pm = self._orient_image_pixmap_for_placement(base_pixmap, img_mat, rot_mat)
+                            if placed_pm.isNull() or placed_pm.width() <= 0 or placed_pm.height() <= 0:
+                                continue
+                            page.add_redact_annot(raw_rect, cross_out=False, fill=None)
+                            item = MovablePixmapItem(placed_pm, item_type="image")
 
-                        scene_x = vis_bbox.x0 * PDF_ZOOM
-                        scene_y = start_y + vis_bbox.y0 * PDF_ZOOM
-                        item.setPos(scene_x, scene_y)
-
-                        scale_x = vis_bbox.width * PDF_ZOOM / base_pixmap.width()
-                        scale_y = vis_bbox.height * PDF_ZOOM / base_pixmap.height()
-                        item.setScaleXY(scale_x, scale_y)
-                        self.z_general += 0.01
-                        item.setZValue(self.z_general)
-                        self.scene.addItem(item)
-
-                # Apply redactions for text and images first so they aren't captured in the vector graphic pixmaps
-                page.apply_redactions(images=2)
-
-                # Extract vector graphics (paths)
-                drawings = page.get_drawings()
-                if drawings:
-                    valid_rects = []
-                    page_area = page.rect.get_area()
-                    for d in drawings:
-                        r = fitz.Rect(d["rect"])
-                        if not r.is_empty and r.get_area() < page_area * 0.5:
-                            valid_rects.append(r)
-
-                    merged = True
-                    while merged:
-                        merged = False
-                        new_rects = []
-                        while valid_rects:
-                            r1 = valid_rects.pop(0)
-                            merged_r1 = False
-                            for i, r2 in enumerate(new_rects):
-                                r2_exp = fitz.Rect(r2.x0 - 2, r2.y0 - 2, r2.x1 + 2, r2.y1 + 2)
-                                if r1.intersects(r2_exp):
-                                    new_rects[i] = r2 | r1
-                                    merged_r1 = True
-                                    merged = True
-                                    break
-                            if not merged_r1:
-                                new_rects.append(r1)
-                        valid_rects = new_rects
-
-                    mat = fitz.Matrix(PDF_ZOOM, PDF_ZOOM)
-                    for raw_bbox in valid_rects:
-                        vis_bbox = raw_bbox * rot_mat if rot_mat is not None else raw_bbox
-                        clip_rect = vis_bbox & page.rect
-                        if clip_rect.is_empty or clip_rect.width <= 0 or clip_rect.height <= 0:
-                            continue
-                        pix = page.get_pixmap(matrix=mat, clip=clip_rect, alpha=True, annots=False)
-                        if pix.width > 0 and pix.height > 0:
-                            img = QImage(
-                                pix.samples,
-                                pix.width,
-                                pix.height,
-                                pix.stride,
-                                QImage.Format.Format_RGBA8888 if pix.alpha else QImage.Format.Format_RGB888,
-                            ).copy()
-                            pixmap = QPixmap.fromImage(img)
-                            item = MovablePixmapItem(pixmap, item_type="image")
-
-                            scene_x = clip_rect.x0 * PDF_ZOOM
-                            scene_y = start_y + clip_rect.y0 * PDF_ZOOM
+                            scene_x = vis_bbox.x0 * PDF_ZOOM
+                            scene_y = start_y + vis_bbox.y0 * PDF_ZOOM
                             item.setPos(scene_x, scene_y)
-                            item.setScale(1.0)
-                            self.z_general += 0.01
-                            item.setZValue(self.z_general)
-                            self.scene.addItem(item)
 
-                            page.add_redact_annot(raw_bbox, cross_out=False, fill=None)
+                            scale_x = vis_bbox.width * PDF_ZOOM / placed_pm.width()
+                            scale_y = vis_bbox.height * PDF_ZOOM / placed_pm.height()
+                            item.setScaleXY(scale_x, scale_y)
+                            extracted_images.append(item)
 
-                page.apply_redactions(images=2)
-            new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
+                    # Apply redactions for text and images only (keep vector graphics intact for extraction below)
+                    page.apply_redactions(images=2, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
+
+                    # Extract vector graphics (paths) with stroke-width padding so H/V lines and strokes are preserved
+                    drawings = page.get_drawings()
+                    has_large_bg = False
+                    if drawings:
+                        valid_rects = []
+                        page_area = page.rect.get_area()
+                        for d in drawings:
+                            r = fitz.Rect(d["rect"])
+                            if r.is_infinite or r.x0 > r.x1 or r.y0 > r.y1:
+                                continue
+                            stroke_w = float(d.get("width") or 0.0)
+                            if r.width == 0.0 and r.height == 0.0 and stroke_w <= 0.0:
+                                continue
+                            pad = stroke_w / 2.0 + 1.0
+                            r_exp = fitz.Rect(r.x0 - pad, r.y0 - pad, r.x1 + pad, r.y1 + pad)
+                            if r_exp.is_empty:
+                                continue
+                            if r_exp.get_area() < page_area * 0.5:
+                                valid_rects.append(r_exp)
+                            else:
+                                has_large_bg = True
+
+                        merged = True
+                        while merged:
+                            merged = False
+                            new_rects = []
+                            while valid_rects:
+                                r1 = valid_rects.pop(0)
+                                merged_r1 = False
+                                for i, r2 in enumerate(new_rects):
+                                    r2_exp = fitz.Rect(r2.x0 - 2, r2.y0 - 2, r2.x1 + 2, r2.y1 + 2)
+                                    if r1.intersects(r2_exp):
+                                        new_rects[i] = r2 | r1
+                                        merged_r1 = True
+                                        merged = True
+                                        break
+                                if not merged_r1:
+                                    new_rects.append(r1)
+                            valid_rects = new_rects
+
+                        mat = fitz.Matrix(PDF_ZOOM, PDF_ZOOM)
+                        for raw_bbox in valid_rects:
+                            vis_bbox = raw_bbox * rot_mat if rot_mat is not None else raw_bbox
+                            clip_rect = vis_bbox & page.rect
+                            if clip_rect.is_empty or clip_rect.width <= 0 or clip_rect.height <= 0:
+                                continue
+                            pix = page.get_pixmap(matrix=mat, clip=clip_rect, alpha=True, annots=False)
+                            if pix.width > 0 and pix.height > 0:
+                                img = QImage(
+                                    pix.samples,
+                                    pix.width,
+                                    pix.height,
+                                    pix.stride,
+                                    QImage.Format.Format_RGBA8888_Premultiplied
+                                    if pix.alpha
+                                    else QImage.Format.Format_RGB888,
+                                ).copy()
+                                pixmap = QPixmap.fromImage(img)
+                                item = MovablePixmapItem(pixmap, item_type="image")
+
+                                scene_x = clip_rect.x0 * PDF_ZOOM
+                                scene_y = start_y + clip_rect.y0 * PDF_ZOOM
+                                item.setPos(scene_x, scene_y)
+                                item.setScale(1.0)
+                                extracted_vectors.append(item)
+
+                                page.add_redact_annot(raw_bbox, cross_out=False, fill=None)
+
+                    vec_graphics_mode = (
+                        fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED
+                        if has_large_bg
+                        else fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
+                    )
+                    page.apply_redactions(images=2, graphics=vec_graphics_mode)
+                if hasattr(self, "_temp_doc_tobytes"):
+                    new_bytes = self._temp_doc_tobytes(temp_doc)
+                else:
+                    new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
+        except Exception as e:
+            logger.error(f"Failed to convert PDF to editable elements: {e}", exc_info=True)
+            QMessageBox.critical(self, "Error Editing PDF", f"Could not convert PDF content for editing:\n\n{e}")
+            return
+
+        self.save_to_history()
+        # Add back-to-front (vectors -> images -> texts) so backgrounds never bury text
+        for item in (*extracted_vectors, *extracted_images, *extracted_texts):
+            self.z_general += 0.01
+            item.setZValue(self.z_general)
+            self.scene.addItem(item)
 
         self._close_doc()
         self.original_pdf_bytes = new_bytes

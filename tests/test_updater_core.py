@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -65,11 +66,10 @@ class TestVersionComparison(unittest.TestCase):
 class TestGitHubUrlAndAssetSelection(unittest.TestCase):
     def test_safe_github_urls(self):
         self.assertTrue(updater.is_safe_github_url("https://github.com/FlueschPluesch/minimal_pdf_editor"))
-        self.assertTrue(
-            updater.is_safe_github_url(
-                "https://objects.githubusercontent.com/github-production-release-asset/foo.exe"
-            )
-        )
+        cdn_url = "https://objects.githubusercontent.com/github-production-release-asset/foo.exe"
+        # UPD-02: CDN hosts are allowed only on redirect hops (allow_cdn_hosts=True), not as initial URLs
+        self.assertFalse(updater.is_safe_github_url(cdn_url))
+        self.assertTrue(updater.is_safe_github_url(cdn_url, allow_cdn_hosts=True))
         self.assertFalse(updater.is_safe_github_url("http://github.com/FlueschPluesch/minimal_pdf_editor"))
         self.assertFalse(updater.is_safe_github_url("file:///C:/Windows/calc.exe"))
         self.assertFalse(updater.is_safe_github_url("https://evil.example.com/Minimal_PDF_Editor.exe"))
@@ -434,21 +434,38 @@ class TestDownloadAndReplace(unittest.TestCase):
                 self.assertEqual(f.read(), retry_bytes)
 
     def test_wait_for_pids_to_exit(self):
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.35)"])
-        self.assertTrue(updater.is_process_alive(proc.pid))
-        ok = updater.wait_for_pids_to_exit([proc.pid], timeout_seconds=5.0)
-        self.assertTrue(ok)
-        self.assertFalse(updater.is_process_alive(proc.pid))
-        proc.wait()
+        # Deterministic child process: exits promptly when its stdin pipe is closed
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+        )
+        closer = None
+        try:
+            self.assertTrue(updater.is_process_alive(proc.pid))
+            closer = threading.Timer(0.15, proc.stdin.close)
+            closer.start()
+            ok = updater.wait_for_pids_to_exit([proc.pid], timeout_seconds=5.0)
+            self.assertTrue(ok)
+            self.assertFalse(updater.is_process_alive(proc.pid))
+        finally:
+            if closer is not None:
+                closer.cancel()
+                closer.join(timeout=2.0)
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
 
         # Timeout test on longer-running process
-        proc2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        proc2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
             ok2 = updater.wait_for_pids_to_exit([proc2.pid], timeout_seconds=0.25)
             self.assertFalse(ok2)
         finally:
-            proc2.terminate()
-            proc2.wait(timeout=3)
+            if proc2.poll() is None:
+                proc2.terminate()
+            proc2.wait(timeout=5)
 
     def test_clean_subprocess_env(self):
         fake_meipass = os.path.abspath(os.path.join(tempfile.gettempdir(), "_MEI99999"))

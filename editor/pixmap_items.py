@@ -1,8 +1,86 @@
 import math
 
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PyQt6.QtWidgets import QGraphicsPixmapItem, QStyle
+
+SHAPE_INNER_SIZE = 50
+MARK_INNER_SIZE = 26
+
+
+def compute_shape_margin(border_width):
+    bw = max(0.0, float(border_width))
+    return max(5, int(math.ceil(bw / 2.0)) + 2)
+
+
+def compute_mark_margin(border_width):
+    bw = max(0.0, float(border_width))
+    return max(2, int(math.ceil(bw / 2.0)) + 1)
+
+
+def render_shape_mark_pixmap(item_type, color, border_width, filled=False):
+    """Render a vector shape or mark into an unclipped transparent QPixmap; returns (pixmap, float_margin)."""
+    bw = max(0.0, float(border_width))
+    if item_type in ("check", "cross"):
+        pad = compute_mark_margin(bw)
+        size = MARK_INNER_SIZE + 2 * pad
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        pen = QPen(
+            color,
+            bw,
+            Qt.PenStyle.SolidLine,
+            Qt.PenCapStyle.RoundCap,
+            Qt.PenJoinStyle.RoundJoin,
+        )
+        painter.setPen(pen)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if item_type == "check":
+            path = QPainterPath(QPointF(pad + 3, pad + 13))
+            path.lineTo(QPointF(pad + 10, pad + 23))
+            path.lineTo(QPointF(pad + 26, pad + 3))
+            painter.drawPath(path)
+        else:
+            painter.drawLine(pad + 3, pad + 3, pad + 23, pad + 23)
+            painter.drawLine(pad + 23, pad + 3, pad + 3, pad + 23)
+        painter.end()
+        return pixmap, float(pad)
+
+    if item_type in ("rect", "circle", "triangle", "line"):
+        pad = compute_shape_margin(bw)
+        size = SHAPE_INNER_SIZE + 2 * pad
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        pen = QPen(color, bw)
+        painter.setPen(pen)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if item_type in ("rect", "circle", "triangle"):
+            if filled:
+                painter.setBrush(color)
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            if item_type == "rect":
+                painter.drawRect(pad, pad, SHAPE_INNER_SIZE, SHAPE_INNER_SIZE)
+            elif item_type == "circle":
+                painter.drawEllipse(pad, pad, SHAPE_INNER_SIZE, SHAPE_INNER_SIZE)
+            elif item_type == "triangle":
+                poly = QPolygonF(
+                    [
+                        QPointF(pad + SHAPE_INNER_SIZE / 2.0, pad),
+                        QPointF(pad + SHAPE_INNER_SIZE, pad + SHAPE_INNER_SIZE),
+                        QPointF(pad, pad + SHAPE_INNER_SIZE),
+                    ]
+                )
+                painter.drawPolygon(poly)
+        else:
+            mid_y = pad + SHAPE_INNER_SIZE // 2
+            painter.drawLine(pad, mid_y, pad + SHAPE_INNER_SIZE, mid_y)
+        painter.end()
+        return pixmap, float(pad)
+
+    return QPixmap(), 0.0
 
 
 class MovablePixmapItem(QGraphicsPixmapItem):
@@ -26,6 +104,16 @@ class MovablePixmapItem(QGraphicsPixmapItem):
         self._orig_pos_snap = None
         self._orig_scale_x_snap = None
         self._orig_scale_y_snap = None
+        if item_type in ("rect", "circle", "triangle", "line"):
+            if pixmap is not None and not pixmap.isNull() and pixmap.width() >= SHAPE_INNER_SIZE:
+                self.draw_margin = max(5.0, (pixmap.width() - SHAPE_INNER_SIZE) / 2.0)
+            else:
+                self.draw_margin = 5.0
+        elif item_type in ("check", "cross"):
+            if pixmap is not None and not pixmap.isNull() and pixmap.width() >= MARK_INNER_SIZE:
+                self.draw_margin = max(2.0, (pixmap.width() - MARK_INNER_SIZE) / 2.0)
+            else:
+                self.draw_margin = 2.0
 
     def _update_transform(self):
         origin = self.transformOriginPoint()
@@ -105,58 +193,30 @@ class MovablePixmapItem(QGraphicsPixmapItem):
             return
         self.prepareGeometryChange()
         bw = getattr(self, "border_width", 3)
-        if self.type_str == "check":
-            pixmap = QPixmap(30, 30)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 15, 12, 25)
-            painter.drawLine(12, 25, 28, 5)
-            painter.end()
+        if self.type_str in ("check", "cross", "rect", "circle", "triangle", "line"):
+            existing_pm = self.pixmap()
+            has_existing = not existing_pm.isNull() and existing_pm.width() > 0 and existing_pm.height() > 0
+            old_w = existing_pm.width() if has_existing else 0
+            old_h = existing_pm.height() if has_existing else 0
+            old_center_scene = (
+                self.mapToScene(QPointF(old_w / 2.0, old_h / 2.0)) if has_existing and self.scene() else None
+            )
+            pixmap, margin = render_shape_mark_pixmap(
+                self.type_str,
+                self.color,
+                bw,
+                filled=getattr(self, "filled", False),
+            )
+            self.draw_margin = margin
             self.setPixmap(pixmap)
-        elif self.type_str == "cross":
-            pixmap = QPixmap(30, 30)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 5, 25, 25)
-            painter.drawLine(25, 5, 5, 25)
-            painter.end()
-            self.setPixmap(pixmap)
-        elif self.type_str in ["rect", "circle", "triangle"]:
-            pixmap = QPixmap(60, 60)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if getattr(self, "filled", False):
-                painter.setBrush(self.color)
-            else:
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-            if self.type_str == "rect":
-                painter.drawRect(5, 5, 50, 50)
-            elif self.type_str == "circle":
-                painter.drawEllipse(5, 5, 50, 50)
-            elif self.type_str == "triangle":
-                poly = QPolygonF([QPointF(30, 5), QPointF(55, 55), QPointF(5, 55)])
-                painter.drawPolygon(poly)
-            painter.end()
-            self.setPixmap(pixmap)
-        elif self.type_str == "line":
-            pixmap = QPixmap(60, 60)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            pen = QPen(self.color, bw)
-            painter.setPen(pen)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.drawLine(5, 30, 55, 30)
-            painter.end()
-            self.setPixmap(pixmap)
+            if old_center_scene is not None and (pixmap.width() != old_w or pixmap.height() != old_h):
+                old_origin = self.transformOriginPoint()
+                if old_origin != QPointF(0.0, 0.0):
+                    dx = (pixmap.width() - old_w) / 2.0
+                    dy = (pixmap.height() - old_h) / 2.0
+                    self.setTransformOriginPoint(QPointF(old_origin.x() + dx, old_origin.y() + dy))
+                new_center_scene = self.mapToScene(QPointF(pixmap.width() / 2.0, pixmap.height() / 2.0))
+                self.setPos(self.pos() + (old_center_scene - new_center_scene))
         elif self.type_str == "brush":
             if hasattr(self, "drawing_points") and self.drawing_points:
                 pad = bw + 2.0
@@ -269,20 +329,25 @@ class MovablePixmapItem(QGraphicsPixmapItem):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
-            if hasattr(editor, "floating_menu"):
-                editor.floating_menu.hide()
 
         if event.button() == Qt.MouseButton.RightButton:
             if editor and hasattr(editor, "save_to_history"):
                 editor.save_to_history()
             if self.scene():
                 self.scene().removeItem(self)
+            if editor and hasattr(editor, "show_floating_menu"):
+                editor.show_floating_menu()
+            elif editor and hasattr(editor, "floating_menu"):
+                editor.floating_menu.hide()
             event.accept()
             return
 
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
+
+        if editor and hasattr(editor, "floating_menu"):
+            editor.floating_menu.hide()
 
         was_selected = self.isSelected()
         if editor and hasattr(editor, "_capture_history_snapshot"):
@@ -332,19 +397,19 @@ class MovablePixmapItem(QGraphicsPixmapItem):
             new_scale_y = self.orig_scale_y
 
             if self.resize_mode == "corner":
-                new_scene_width = orig_scene_width + local_diff.x()
-                if new_scene_width > 10:
-                    scale_factor = new_scene_width / orig_scene_width
-                    new_scale_x = self.orig_scale_x * scale_factor
-                    new_scale_y = self.orig_scale_y * scale_factor
+                min_scale_factor = min(1.0, max(10.0 / orig_scene_width, 10.0 / orig_scene_height))
+                raw_scale_factor = (orig_scene_width + local_diff.x()) / orig_scene_width
+                scale_factor = max(min_scale_factor, raw_scale_factor)
+                new_scale_x = self.orig_scale_x * scale_factor
+                new_scale_y = self.orig_scale_y * scale_factor
             elif self.resize_mode == "right":
-                new_scene_width = orig_scene_width + local_diff.x()
-                if new_scene_width > 10:
-                    new_scale_x = new_scene_width / rect.width()
+                min_w = min(10.0, orig_scene_width)
+                new_scene_width = max(min_w, orig_scene_width + local_diff.x())
+                new_scale_x = new_scene_width / rect.width()
             elif self.resize_mode == "bottom":
-                new_scene_height = orig_scene_height + local_diff.y()
-                if new_scene_height > 10:
-                    new_scale_y = new_scene_height / rect.height()
+                min_h = min(10.0, orig_scene_height)
+                new_scene_height = max(min_h, orig_scene_height + local_diff.y())
+                new_scale_y = new_scene_height / rect.height()
 
             self.setScaleXY(new_scale_x, new_scale_y)
             if hasattr(self, "orig_top_left_scene"):
@@ -354,7 +419,7 @@ class MovablePixmapItem(QGraphicsPixmapItem):
         else:
             super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event):
+    def _finish_interaction(self):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
@@ -364,9 +429,6 @@ class MovablePixmapItem(QGraphicsPixmapItem):
             if editor and hasattr(editor, "last_scales"):
                 # Save the max scale to use for new items
                 editor.last_scales[self.type_str] = max(self.scale_x, self.scale_y)
-            event.accept()
-        else:
-            super().mouseReleaseEvent(event)
 
         changed = (
             self._orig_pos_snap is not None and self.pos() != self._orig_pos_snap
@@ -382,8 +444,31 @@ class MovablePixmapItem(QGraphicsPixmapItem):
         self._orig_scale_x_snap = None
         self._orig_scale_y_snap = None
 
+        if changed and editor and hasattr(editor, "refresh_search_if_active") and self.scene():
+            if any(getattr(it, "type_str", None) == "text" for it in self.scene().selectedItems()):
+                editor.refresh_search_if_active()
+
         if editor and hasattr(editor, "show_floating_menu") and self.isSelected():
             editor.show_floating_menu()
+
+    def mouseReleaseEvent(self, event):
+        btn = event.button() if hasattr(event, "button") else Qt.MouseButton.LeftButton
+        if btn != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+
+        if self.resizing:
+            self._finish_interaction()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+            self._finish_interaction()
+
+    def sceneEvent(self, event):
+        if event.type() == QEvent.Type.UngrabMouse:
+            if self.resizing or self._pre_interaction_state is not None:
+                self._finish_interaction()
+        return super().sceneEvent(event)
 
     def paint(self, painter, option, widget=None):
         state = option.state

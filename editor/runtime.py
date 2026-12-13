@@ -3,6 +3,7 @@ from logging.handlers import RotatingFileHandler
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,11 +18,11 @@ from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap, QPoly
 from PyQt6.QtWidgets import QApplication, QMessageBox, QProxyStyle, QStyle, QStyleFactory
 
 from editor.constants import PROJECT_ROOT
-from updater.constants import resolve_facade_attr
 from updater.process_utils import is_safe_updater_run_dir
 
 logger = logging.getLogger(__name__)
 _ORIG_WINREG = winreg
+_ORIG_IS_SAFE_UPDATER_RUN_DIR = is_safe_updater_run_dir
 
 
 def resolve_attr(name: str, local_val, orig_val, facades=("main",)):
@@ -56,9 +57,13 @@ def get_safe_log_path(filename: str = "log.txt") -> str:
         local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
         candidates.append(os.path.join(local_app, "MinimalPDFEditor"))
     elif sys.platform == "darwin":
-        candidates.append(os.path.join(os.path.expanduser("~/Library/Logs"), "MinimalPDFEditor"))
+        home_dir = os.environ.get("HOME") or os.path.expanduser("~")
+        candidates.append(os.path.join(home_dir, "Library", "Logs", "MinimalPDFEditor"))
     else:
-        candidates.append(os.path.join(os.path.expanduser("~/.local/share"), "MinimalPDFEditor"))
+        xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(
+            os.environ.get("HOME") or os.path.expanduser("~"), ".local", "share"
+        )
+        candidates.append(os.path.join(xdg_data, "MinimalPDFEditor"))
     candidates.append(os.path.join(tempfile.gettempdir(), "MinimalPDFEditor"))
 
     for directory in candidates:
@@ -141,12 +146,12 @@ def configure_logging(log_path=None):
 def _escape_desktop_exec_arg(arg: str) -> str:
     """Quote and escape an executable/script argument per the Freedesktop Desktop Entry Spec."""
     clean = str(arg).replace("\r", "").replace("\n", "")
-    # Inside double quotes, escape backslash, double-quote, backtick, dollar, and percent
+    # Two-level escaping: Desktop Entry string unescaping (\\ -> \) runs before Exec double-quote unescaping
     escaped = (
-        clean.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("`", "\\`")
-        .replace("$", "\\$")
+        clean.replace("\\", "\\\\\\\\")
+        .replace('"', '\\\\"')
+        .replace("`", "\\\\`")
+        .replace("$", "\\\\$")
         .replace("%", "%%")
     )
     return f'"{escaped}"'
@@ -186,11 +191,35 @@ def parse_startup_args(argv):
     return result
 
 
+def _rmtree_handle_readonly(func, path, _exc_info):
+    """Clear read-only attributes (e.g. copied read-only .exe on Windows) and retry removal."""
+    try:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        func(path)
+    except OSError:
+        pass
+
+
+def _rmtree_ignore_errors_readonly(path: str) -> None:
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_rmtree_handle_readonly)
+        else:
+            shutil.rmtree(path, onerror=_rmtree_handle_readonly)
+    except OSError:
+        pass
+
+
 def schedule_updater_cleanup(cleanup_dir, parent=None, max_attempts=40, initial_delay_ms=1500):
     """Asynchronously remove a validated temporary updater run directory after updater exits."""
     if not cleanup_dir:
         return
-    safe_run_dir_fn = resolve_facade_attr("is_safe_updater_run_dir", is_safe_updater_run_dir)
+    safe_run_dir_fn = resolve_attr(
+        "is_safe_updater_run_dir",
+        is_safe_updater_run_dir,
+        _ORIG_IS_SAFE_UPDATER_RUN_DIR,
+        facades=("main", "updater"),
+    )
     if not safe_run_dir_fn(cleanup_dir):
         logger.warning(f"Rejected unsafe --cleanup-updater path: {cleanup_dir}")
         return
@@ -208,7 +237,7 @@ def schedule_updater_cleanup(cleanup_dir, parent=None, max_attempts=40, initial_
             logger.warning(f"Aborted cleanup of unsafe updater path: {cleanup_dir}")
             timer.stop()
             return
-        shutil.rmtree(cleanup_dir, ignore_errors=True)
+        _rmtree_ignore_errors_readonly(cleanup_dir)
         if not os.path.exists(cleanup_dir) or attempts["count"] >= max_attempts:
             timer.stop()
 
@@ -258,9 +287,10 @@ class DarkFusionProxyStyle(QProxyStyle):
 
 def apply_dark_app_style(app: QApplication) -> None:
     """Apply Fusion dark palette & crisp vector indicator arrows (prevents Qt 6.12 Win11 dark-box spinbox bug)."""
-    fusion = QStyleFactory.create("Fusion")
-    if fusion is not None:
-        app.setStyle(DarkFusionProxyStyle(fusion))
+    if not isinstance(app.style(), DarkFusionProxyStyle):
+        fusion = QStyleFactory.create("Fusion")
+        if fusion is not None:
+            app.setStyle(DarkFusionProxyStyle(fusion))
 
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window, QColor("#1e1e1e"))

@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,9 +15,11 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from updater.constants import PREFERRED_WINDOWS_ASSET_NAME, ReleaseInfo, resolve_facade_attr
 from updater.github_client import is_safe_github_url
 from updater.process_utils import (
+    _clear_readonly_if_needed,
     _close_windows_job,
     _create_windows_job_for_process,
     _is_reparse_or_link,
+    _rmtree_readonly_safe,
     _terminate_process_tree,
     check_directory_writable,
     get_clean_subprocess_env,
@@ -53,13 +56,32 @@ def validate_updater_manifest(manifest: object, strict_paths: Optional[bool] = N
     if strict_paths is None:
         strict_paths = is_frozen or not allow_insecure_local
 
+    is_link_fn = resolve_facade_attr("_is_reparse_or_link", _is_reparse_or_link)
     target_exe = sanitized.get("target_exe")
-    if not isinstance(target_exe, str) or not target_exe.strip() or "\x00" in target_exe:
+    if not isinstance(target_exe, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in target_exe):
         raise ValueError("Update manifest is missing a valid 'target_exe' path.")
-    if not target_exe.strip().lower().endswith(".exe"):
+    target_exe_clean = target_exe.strip()
+    if not target_exe_clean:
+        raise ValueError("Update manifest is missing a valid 'target_exe' path.")
+    slash_norm = target_exe_clean.replace("/", "\\")
+    if slash_norm.startswith(("\\\\", "\\??\\")):
+        raise ValueError("Update manifest 'target_exe' cannot be a UNC or device path.")
+    is_win_drive_abs = bool(re.match(r"^[A-Za-z]:[\\/]", target_exe_clean))
+    if not (os.path.isabs(target_exe_clean) or is_win_drive_abs):
+        raise ValueError("Update manifest 'target_exe' must be an absolute path.")
+    if ":" in (target_exe_clean[2:] if is_win_drive_abs else target_exe_clean):
+        raise ValueError("Update manifest 'target_exe' cannot contain alternate data stream syntax (':').")
+    if os.path.abspath(target_exe_clean).startswith("\\\\"):
+        raise ValueError("Update manifest 'target_exe' cannot be a UNC or device path.")
+    if ".." in re.split(r"[\\/]", target_exe_clean):
+        raise ValueError("Update manifest 'target_exe' cannot contain parent traversal ('..').")
+    if not target_exe_clean.lower().endswith(".exe"):
         raise ValueError("Update manifest 'target_exe' must point to a Windows executable (.exe).")
-    if _is_reparse_or_link(target_exe):
+    if is_link_fn(target_exe_clean):
         raise ValueError("Update manifest 'target_exe' cannot be a symlink or junction.")
+    if os.path.isdir(target_exe_clean):
+        raise ValueError("Update manifest 'target_exe' cannot be a directory.")
+    sanitized["target_exe"] = target_exe_clean
 
     safe_url_fn = resolve_facade_attr("is_safe_github_url", is_safe_github_url)
     safe_run_dir_fn = resolve_facade_attr("is_safe_updater_run_dir", is_safe_updater_run_dir)
@@ -76,7 +98,12 @@ def validate_updater_manifest(manifest: object, strict_paths: Optional[bool] = N
         val = sanitized.get(path_key)
         if val is None or val == "":
             continue
-        if not isinstance(val, str) or "\x00" in val or _is_reparse_or_link(val):
+        if (
+            not isinstance(val, str)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in val)
+            or is_link_fn(val)
+            or is_link_fn(os.path.abspath(val))
+        ):
             raise ValueError(f"Update manifest '{path_key}' is invalid or a symlink/junction.")
 
     if strict_paths:
@@ -146,15 +173,17 @@ def prepare_and_launch_updater(
         editor.setEnabled(was_enabled)
 
     # 1. Capture complete editing session in an unpredictable mkdtemp directory
-    sessions_root = resolve_facade_attr("get_update_sessions_base_dir", get_update_sessions_base_dir)()
-    os.makedirs(sessions_root, exist_ok=True)
-    session_dir = tempfile.mkdtemp(prefix=f"session_{ts}_{pid}_", dir=sessions_root)
+    session_dir = None
     try:
+        sessions_root = resolve_facade_attr("get_update_sessions_base_dir", get_update_sessions_base_dir)()
+        os.makedirs(sessions_root, exist_ok=True)
+        session_dir = tempfile.mkdtemp(prefix=f"session_{ts}_{pid}_", dir=sessions_root)
         capture_fn = resolve_facade_attr("capture_editor_session", capture_editor_session)
         capture_fn(editor, session_dir)
     except Exception as e:
         logger.error("Failed to save session before update", exc_info=True)
-        shutil.rmtree(session_dir, ignore_errors=True)
+        if session_dir:
+            _rmtree_readonly_safe(session_dir)
         _restore_editor_ui()
         QMessageBox.critical(
             editor,
@@ -165,19 +194,27 @@ def prepare_and_launch_updater(
         return False
 
     # 2. Prepare temp updater copy in an unpredictable mkdtemp directory so target_exe is unlocked
-    updater_root = resolve_facade_attr("get_updater_base_dir", get_updater_base_dir)()
-    os.makedirs(updater_root, exist_ok=True)
-    updater_dir = tempfile.mkdtemp(prefix=f"run_{ts}_{pid}_", dir=updater_root)
-
-    ready_file = os.path.join(updater_dir, "updater_ready.flag")
-    ack_file = os.path.join(updater_dir, "restored_ack.flag")
-    manifest_path = os.path.join(updater_dir, "manifest.json")
+    updater_dir = None
+    ready_file = None
     job_handle = None
+    clear_ro_fn = resolve_facade_attr("_clear_readonly_if_needed", _clear_readonly_if_needed)
+    create_job_fn = resolve_facade_attr("_create_windows_job_for_process", _create_windows_job_for_process)
+    close_job_fn = resolve_facade_attr("_close_windows_job", _close_windows_job)
+    term_tree_fn = resolve_facade_attr("_terminate_process_tree", _terminate_process_tree)
 
     try:
+        updater_root = resolve_facade_attr("get_updater_base_dir", get_updater_base_dir)()
+        os.makedirs(updater_root, exist_ok=True)
+        updater_dir = tempfile.mkdtemp(prefix=f"run_{ts}_{pid}_", dir=updater_root)
+
+        ready_file = os.path.join(updater_dir, "updater_ready.flag")
+        ack_file = os.path.join(updater_dir, "restored_ack.flag")
+        manifest_path = os.path.join(updater_dir, "manifest.json")
+
         src_exe = updater_source_exe or target_exe
         updater_exe = os.path.join(updater_dir, "Minimal_PDF_Editor_Updater.exe")
         shutil.copy2(src_exe, updater_exe)
+        clear_ro_fn(updater_exe)
 
         effective_allow_local = (
             bool(allow_insecure_local) if not getattr(sys, "frozen", False) else False
@@ -212,12 +249,13 @@ def prepare_and_launch_updater(
             close_fds=True,
             creationflags=creationflags,
         )
-        job_handle = _create_windows_job_for_process(proc)
+        job_handle = create_job_fn(proc)
     except Exception as e:
         logger.error("Failed to launch updater process", exc_info=True)
-        _close_windows_job(job_handle)
-        shutil.rmtree(session_dir, ignore_errors=True)
-        shutil.rmtree(updater_dir, ignore_errors=True)
+        close_job_fn(job_handle)
+        _rmtree_readonly_safe(session_dir)
+        if updater_dir:
+            _rmtree_readonly_safe(updater_dir)
         _restore_editor_ui()
         QMessageBox.critical(
             editor,
@@ -232,7 +270,7 @@ def prepare_and_launch_updater(
     try:
         while time.monotonic() < deadline:
             QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
-            if os.path.exists(ready_file):
+            if ready_file and os.path.exists(ready_file):
                 ready = True
                 break
             if proc.poll() is not None:
@@ -243,10 +281,10 @@ def prepare_and_launch_updater(
 
     if not ready:
         logger.error("Updater process exited or timed out before signaling readiness")
-        _terminate_process_tree(proc, job_handle=job_handle)
-        _close_windows_job(job_handle)
-        shutil.rmtree(session_dir, ignore_errors=True)
-        shutil.rmtree(updater_dir, ignore_errors=True)
+        term_tree_fn(proc, job_handle=job_handle)
+        close_job_fn(job_handle)
+        _rmtree_readonly_safe(session_dir)
+        _rmtree_readonly_safe(updater_dir)
         editor.setEnabled(was_enabled)
         QMessageBox.critical(
             editor,
@@ -257,7 +295,7 @@ def prepare_and_launch_updater(
         return False
 
     # Detach job handle cleanly without killing the running updater process tree
-    _close_windows_job(job_handle)
+    close_job_fn(job_handle)
 
     # 4. Close the main application cleanly so the updater can replace the .exe
     logger.info("Updater is ready; closing main application for update.")

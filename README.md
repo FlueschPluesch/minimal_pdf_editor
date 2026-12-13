@@ -33,7 +33,7 @@ When contributing new features or tests, keep modules cohesive and well below th
 
 ## Requirements
 
-The app runs on Python 3.10+ and uses pinned dependencies in `requirements.txt`:
+The app runs on Python 3.11+ and uses pinned dependencies in `requirements.txt`:
 - `PyQt6` (for the graphical user interface)
 - `PyMuPDF` (for the deep PDF backend manipulation)
 - `Pillow` (for multi-resolution icon conversion during builds)
@@ -53,7 +53,7 @@ We provide automated build scripts for Windows, macOS, and Linux that create an 
    ```
    Optional flags:
    - `-Force`: forcefully close any running `Minimal_PDF_Editor` instance before building.
-   - `-UpgradeDeps`: upgrade packages when installing `requirements.txt`.
+   - `-UpgradeDeps`: upgrade `pip` and eagerly refresh transitive dependencies (`--upgrade-strategy eager`) while keeping exact pins in `requirements.txt` fixed (bump direct versions in `requirements.txt` explicitly).
 3. You will find your standalone `Minimal_PDF_Editor.exe` in the newly created `dist/` directory.
 
 ### macOS / Linux
@@ -62,7 +62,7 @@ We provide automated build scripts for Windows, macOS, and Linux that create an 
    ```bash
    chmod +x build.sh
    ```
-3. Run the script (optionally pass `--upgrade-deps` to upgrade packages):
+3. Run the script (optionally pass `--upgrade-deps` to upgrade `pip` and eagerly refresh transitive dependencies via `--upgrade-strategy eager` while keeping exact pins in `requirements.txt` fixed):
    ```bash
    ./build.sh
    ```

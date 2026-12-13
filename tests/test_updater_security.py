@@ -19,6 +19,7 @@ if _TESTS_DIR not in sys.path:
 from updater_test_helpers import (
     _LocalTestServer,
     _create_sample_pdf_bytes,
+    _env_isolation,
     _get_qapp,
     _make_minimal_pe,
     _process_events_until,
@@ -32,6 +33,12 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
 
     def setUp(self):
         _get_qapp()
+        _env_isolation.reset_isolated_qsettings()
+        self.addCleanup(_env_isolation.reset_isolated_qsettings)
+
+    def _track_widget(self, widget):
+        self.addCleanup(_env_isolation.destroy_qt_widget, widget)
+        return widget
 
     def test_upd01_transient_rollback_failure_never_deletes_backup_on_retry(self):
         """UPD-01: If rollback os.replace(backup, target) fails on iter 1, iter 2 must NOT delete backup_exe."""
@@ -167,7 +174,7 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
                 return p
 
             with mock.patch.object(updater, "launch_updated_app", side_effect=crashing_launch):
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win.show()
                 self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
                 self.assertEqual(win.step_rows[2].state, "done")
@@ -206,7 +213,7 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
                     },
                     f,
                 )
-            ed = app_main.PDFEditor(skip_first_run=True)
+            ed = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             self.assertFalse(updater.restore_editor_session(ed, tmp))
 
             # Case 2: editor.restore_state returns False
@@ -259,14 +266,16 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
                 )
             self.assertFalse(os.path.exists(dest))
 
-            dlg = updater.UpdateCheckDialog(
-                None,
-                current_version="V2.6.0",
-                build_number=71,
-                platform_system="Windows",
-                is_frozen=True,
-                api_url=f"{srv.base_url}/latest_no_digest",
-                allow_insecure_local=True,
+            dlg = self._track_widget(
+                updater.UpdateCheckDialog(
+                    None,
+                    current_version="V2.6.0",
+                    build_number=71,
+                    platform_system="Windows",
+                    is_frozen=True,
+                    api_url=f"{srv.base_url}/latest_no_digest",
+                    allow_insecure_local=True,
+                )
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertFalse(dlg.btn_update.isHidden())
@@ -324,7 +333,7 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
                     },
                     f,
                 )
-            ed = app_main.PDFEditor(skip_first_run=True)
+            ed = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             self.assertFalse(updater.restore_editor_session(ed, sess_dir))
 
             # 2. Corrupted PDF blob (digest mismatch)
@@ -367,18 +376,49 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
             self.assertIsNotNone(ed.undo_stack[0]["pdf_bytes"])
             ed.close()
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows GetProcessTimes API test")
     def test_upd09_pid_reuse_detected_via_creation_time(self):
         """UPD-09: Recycled PID with different creation timestamp is treated as exited rather than stalling."""
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
             real_ct = updater.get_process_creation_time(proc.pid)
-            if sys.platform == "win32" and real_ct is not None:
-                stale_identity = [{"pid": proc.pid, "create_time": real_ct - 1000, "image_path": None}]
-                ok = updater.wait_for_pids_to_exit(stale_identity, timeout_seconds=1.0, poll_interval=0.05)
-                self.assertTrue(ok)
+            self.assertIsNotNone(real_ct, "get_process_creation_time() must return a valid FILETIME on Windows")
+            # Matching identity keeps waiting (process is still the original one)
+            matching_identity = [{"pid": proc.pid, "create_time": real_ct, "image_path": None}]
+            self.assertFalse(updater.wait_for_pids_to_exit(matching_identity, timeout_seconds=0.15, poll_interval=0.05))
+            # Stale creation timestamp (recycled PID) is immediately treated as exited
+            stale_identity = [{"pid": proc.pid, "create_time": real_ct - 1000, "image_path": None}]
+            ok = updater.wait_for_pids_to_exit(stale_identity, timeout_seconds=1.0, poll_interval=0.05)
+            self.assertTrue(ok)
         finally:
-            proc.terminate()
+            if proc.poll() is None:
+                proc.terminate()
             proc.wait(timeout=5)
+
+    def test_upd09_tracked_process_alive_cross_platform_mocked(self):
+        """TST-05: Cross-platform unit test for _is_tracked_process_still_alive creation-time & image-path checks."""
+        entry = {"pid": 4321, "create_time": 100000, "image_path": r"C:\Apps\Minimal_PDF_Editor.exe"}
+        with mock.patch("updater.process_utils.sys.platform", "win32"), \
+             mock.patch.object(updater, "is_process_alive", return_value=True), \
+             mock.patch.object(updater, "get_process_creation_time", return_value=100000), \
+             mock.patch.object(updater, "get_process_image_path", return_value=r"C:\Apps\Minimal_PDF_Editor.exe"):
+            self.assertTrue(updater._is_tracked_process_still_alive(entry))
+
+        with mock.patch("updater.process_utils.sys.platform", "win32"), \
+             mock.patch.object(updater, "is_process_alive", return_value=True), \
+             mock.patch.object(updater, "get_process_creation_time", return_value=999999):
+            self.assertFalse(updater._is_tracked_process_still_alive(entry))
+
+        with mock.patch("updater.process_utils.sys.platform", "win32"), \
+             mock.patch.object(updater, "is_process_alive", return_value=True), \
+             mock.patch.object(updater, "get_process_creation_time", return_value=None):
+            self.assertFalse(updater._is_tracked_process_still_alive(entry))
+
+        with mock.patch("updater.process_utils.sys.platform", "win32"), \
+             mock.patch.object(updater, "is_process_alive", return_value=True), \
+             mock.patch.object(updater, "get_process_creation_time", return_value=100000), \
+             mock.patch.object(updater, "get_process_image_path", return_value=r"C:\Windows\notepad.exe"):
+            self.assertFalse(updater._is_tracked_process_still_alive(entry))
 
     def test_upd10_cleanup_stale_update_sessions(self):
         """UPD-10: cleanup_stale_update_sessions removes old session_* dirs and preserves fresh/unrelated ones."""
@@ -446,7 +486,7 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
             with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch), mock.patch(
                 "builtins.open", side_effect=flaky_open
             ):
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win.show()
                 self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
                 self.assertGreaterEqual(ack_reads["n"], 2)
@@ -490,7 +530,7 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
             pdf_path = os.path.join(tmp, "memo.pdf")
             with open(pdf_path, "wb") as f:
                 f.write(_create_sample_pdf_bytes())
-            ed = app_main.PDFEditor(skip_first_run=True)
+            ed = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             ed.open_pdf_file(pdf_path)
             for _ in range(10):
                 ed.save_to_history()
@@ -517,14 +557,16 @@ class TestAuditSecurityAndReliabilityRegressions(unittest.TestCase):
             }
         ).encode("utf-8")
         with _LocalTestServer({"/unparseable": (200, {}, payload)}) as srv:
-            dlg = updater.UpdateCheckDialog(
-                None,
-                current_version="V2.6.0",
-                build_number=71,
-                platform_system="Windows",
-                is_frozen=True,
-                api_url=f"{srv.base_url}/unparseable",
-                allow_insecure_local=True,
+            dlg = self._track_widget(
+                updater.UpdateCheckDialog(
+                    None,
+                    current_version="V2.6.0",
+                    build_number=71,
+                    platform_system="Windows",
+                    is_frozen=True,
+                    api_url=f"{srv.base_url}/unparseable",
+                    allow_insecure_local=True,
+                )
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertNotIn("Up to Date", dlg.lbl_status_title.text())

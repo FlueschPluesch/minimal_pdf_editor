@@ -3,9 +3,12 @@ import http.client
 import logging
 import os
 import re
+import selectors
 import shutil
 import socket
+import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -63,13 +66,146 @@ def _safe_remove(path: str):
     try:
         os.remove(path)
     except PermissionError:
-        _clear_readonly_if_needed(path)
+        resolve_facade_attr("_clear_readonly_if_needed", _clear_readonly_if_needed)(path)
         try:
             os.remove(path)
         except OSError:
             pass
     except OSError:
         pass
+
+
+def _wait_socket_event(raw_sock, event_mask: int, wait_for: float) -> bool:
+    """Wait up to wait_for seconds for raw_sock readiness via DefaultSelector (avoids POSIX FD_SETSIZE limits)."""
+    with selectors.DefaultSelector() as sel:
+        sel.register(raw_sock, event_mask)
+        return bool(sel.select(timeout=wait_for))
+
+
+def _abort_socket(raw_sock) -> None:
+    """Best-effort immediate shutdown/close of the underlying OS socket to unblock stalled reads on cancellation."""
+    if raw_sock is None:
+        return
+    try:
+        socket.socket.shutdown(raw_sock, socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        real_close = getattr(socket.socket, "_real_close", None)
+        if callable(real_close):
+            real_close(raw_sock)
+        else:
+            socket.socket.close(raw_sock)
+    except OSError:
+        pass
+
+
+def _read_http_chunk_cancellable(
+    resp,
+    raw_sock,
+    buf_size: int,
+    timeout: float,
+    read_slice_timeout: float,
+    last_data_time: float,
+    cancel_check: Optional[Callable[[], bool]],
+) -> bytes:
+    """Read a chunk using selector slices so cancellation interrupts stalls without tripping SocketIO._timeout_occurred."""
+    is_ssl = isinstance(raw_sock, ssl.SSLSocket)
+    while True:
+        if cancel_check and cancel_check():
+            raise UpdateCancelledError("Download cancelled by user.")
+        if resp.isclosed():
+            return b""
+        if not getattr(resp, "chunked", False) and getattr(resp, "length", None) == 0:
+            return b""
+
+        is_chunked = bool(getattr(resp, "chunked", False))
+        awaiting_chunk_header = is_chunked and getattr(resp, "chunk_left", None) in (None, 0)
+
+        # For HTTPS (SSLSocket) when not inside chunked readline(), drive read1() non-blockingly so
+        # partial TLS records or TLS 1.3 post-handshake control records raise SSLWantReadError/SSLWantWriteError
+        # immediately without blocking for the full socket timeout or tripping SocketIO._timeout_occurred.
+        if is_ssl and not awaiting_chunk_header:
+            if raw_sock.fileno() == -1:
+                if cancel_check and cancel_check():
+                    raise UpdateCancelledError("Download cancelled by user.")
+                return resp.read1(buf_size)
+            old_to = raw_sock.gettimeout()
+            raw_sock.setblocking(False)
+            want_event = None
+            try:
+                return resp.read1(buf_size)
+            except ssl.SSLWantReadError:
+                want_event = selectors.EVENT_READ
+            except ssl.SSLWantWriteError:
+                want_event = selectors.EVENT_WRITE
+            finally:
+                try:
+                    if raw_sock.fileno() != -1:
+                        raw_sock.settimeout(old_to)
+                except OSError:
+                    pass
+
+            if cancel_check and cancel_check():
+                raise UpdateCancelledError("Download cancelled by user.")
+            remaining = timeout - (time.monotonic() - last_data_time)
+            if remaining <= 0:
+                raise UpdateStepError(1, "Download timed out.")
+            wait_for = min(read_slice_timeout, remaining)
+            if raw_sock.fileno() == -1:
+                continue
+            _wait_socket_event(raw_sock, want_event, wait_for)
+            if cancel_check and cancel_check():
+                raise UpdateCancelledError("Download cancelled by user.")
+            if time.monotonic() - last_data_time >= timeout:
+                raise UpdateStepError(1, "Download timed out.")
+            continue
+
+        has_buffered = False
+        want_event = selectors.EVENT_READ
+        try:
+            if hasattr(raw_sock, "pending") and raw_sock.pending() > 0:
+                has_buffered = True
+            elif resp.fp is not None and hasattr(resp.fp, "peek"):
+                old_to = raw_sock.gettimeout()
+                raw_sock.setblocking(False)
+                try:
+                    if resp.fp.peek(1):
+                        has_buffered = True
+                except ssl.SSLWantWriteError:
+                    has_buffered = False
+                    want_event = selectors.EVENT_WRITE
+                except (BlockingIOError, ssl.SSLWantReadError):
+                    has_buffered = False
+                finally:
+                    try:
+                        if raw_sock.fileno() != -1:
+                            raw_sock.settimeout(old_to)
+                    except OSError:
+                        pass
+        except OSError:
+            has_buffered = True
+
+        if has_buffered:
+            return resp.read1(buf_size)
+
+        remaining = timeout - (time.monotonic() - last_data_time)
+        if remaining <= 0:
+            raise UpdateStepError(1, "Download timed out.")
+        wait_for = min(read_slice_timeout, remaining)
+        if raw_sock.fileno() == -1:
+            if cancel_check and cancel_check():
+                raise UpdateCancelledError("Download cancelled by user.")
+            return resp.read1(buf_size)
+
+        if _wait_socket_event(raw_sock, want_event, wait_for):
+            if cancel_check and cancel_check():
+                raise UpdateCancelledError("Download cancelled by user.")
+            return resp.read1(buf_size)
+        if cancel_check and cancel_check():
+            raise UpdateCancelledError("Download cancelled by user.")
+        if time.monotonic() - last_data_time >= timeout:
+            raise UpdateStepError(1, "Download timed out.")
 
 
 def download_file_with_progress(
@@ -124,31 +260,39 @@ def download_file_with_progress(
             "Accept": "application/octet-stream",
         },
     )
+    safe_remove_fn = resolve_facade_attr("_safe_remove", _safe_remove)
+    redirect_cls = resolve_facade_attr("_SafeRedirectHandler", _SafeRedirectHandler)
     opener = urllib.request.build_opener(
-        _SafeRedirectHandler(allow_insecure_local=allow_insecure_local)
+        redirect_cls(allow_insecure_local=allow_insecure_local, allow_cdn_hosts=True)
     )
 
     downloaded = 0
     hasher = hashlib.sha256()
     start_time = time.monotonic()
     last_emit = 0.0
-    read_slice_timeout = min(2.0, max(0.2, float(timeout)))
+    read_slice_timeout = min(0.5, max(0.1, float(timeout)))
 
     try:
         with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl()
             if final_url and not safe_url_fn(
-                final_url, allow_insecure_local=allow_insecure_local
+                final_url,
+                allow_insecure_local=allow_insecure_local,
+                allow_cdn_hosts=True,
             ):
                 raise UpdateStepError(1, f"Blocked insecure redirect to: {final_url}")
 
-            # Shorten socket read timeout so cancellation interrupts stalled streams promptly
-            try:
-                raw_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-                if raw_sock is not None and hasattr(raw_sock, "settimeout"):
-                    raw_sock.settimeout(read_slice_timeout)
-            except Exception:
-                pass
+            raw_sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+            use_select_reader = (
+                isinstance(resp, http.client.HTTPResponse)
+                and isinstance(raw_sock, socket.socket)
+                and hasattr(resp, "read1")
+            )
+            if use_select_reader:
+                try:
+                    raw_sock.settimeout(float(timeout))
+                except OSError:
+                    pass
 
             content_length_hdr = (resp.headers.get("Content-Length") or "").strip()
             content_length = (
@@ -164,37 +308,87 @@ def download_file_with_progress(
             total_bytes = content_length or expected_size or 0
 
             last_data_time = time.monotonic()
-            with open(dest_path, "wb") as out_f:
-                while True:
-                    if cancel_check and cancel_check():
-                        raise UpdateCancelledError("Download cancelled by user.")
+            cancel_watch_stop = threading.Event()
+            cancel_watcher = None
+            cancel_owner = getattr(cancel_check, "__self__", None) if cancel_check else None
+            cancel_closer = None
+            if use_select_reader and cancel_check is not None:
+                cancel_closer = lambda _s=raw_sock: _abort_socket(_s)
+                reg_fn = getattr(cancel_owner, "_register_cancel_closer", None)
+                if callable(reg_fn):
+                    reg_fn(cancel_closer)
 
-                    try:
-                        chunk = resp.read(65536)
-                    except (socket.timeout, TimeoutError) as te:
+                def _watch_cancel():
+                    while not cancel_watch_stop.wait(0.05):
+                        try:
+                            if cancel_check():
+                                _abort_socket(raw_sock)
+                                return
+                        except Exception:
+                            return
+
+                cancel_watcher = threading.Thread(
+                    target=_watch_cancel,
+                    name="mpe-download-cancel-watch",
+                    daemon=True,
+                )
+                cancel_watcher.start()
+
+            try:
+                with open(dest_path, "wb") as out_f:
+                    while True:
                         if cancel_check and cancel_check():
-                            raise UpdateCancelledError("Download cancelled by user.") from te
-                        if time.monotonic() - last_data_time >= timeout:
+                            raise UpdateCancelledError("Download cancelled by user.")
+
+                        try:
+                            if use_select_reader:
+                                chunk = _read_http_chunk_cancellable(
+                                    resp,
+                                    raw_sock,
+                                    65536,
+                                    float(timeout),
+                                    read_slice_timeout,
+                                    last_data_time,
+                                    cancel_check,
+                                )
+                            else:
+                                chunk = resp.read(65536)
+                        except (socket.timeout, TimeoutError) as te:
+                            if cancel_check and cancel_check():
+                                raise UpdateCancelledError("Download cancelled by user.") from te
                             raise UpdateStepError(1, "Download timed out.") from te
-                        continue
+                        except (OSError, http.client.HTTPException, ValueError) as io_err:
+                            if cancel_check and cancel_check():
+                                raise UpdateCancelledError("Download cancelled by user.") from io_err
+                            raise
 
-                    if not chunk:
-                        break
-                    last_data_time = time.monotonic()
-                    if downloaded + len(chunk) > max_allowed:
-                        raise UpdateStepError(
-                            1,
-                            f"Downloaded file exceeded allowed size limit ({format_bytes(max_allowed)}).",
-                        )
-                    out_f.write(chunk)
-                    hasher.update(chunk)
-                    downloaded += len(chunk)
+                        if not chunk:
+                            if cancel_check and cancel_check():
+                                raise UpdateCancelledError("Download cancelled by user.")
+                            break
+                        last_data_time = time.monotonic()
+                        if downloaded + len(chunk) > max_allowed:
+                            raise UpdateStepError(
+                                1,
+                                f"Downloaded file exceeded allowed size limit ({format_bytes(max_allowed)}).",
+                            )
+                        out_f.write(chunk)
+                        hasher.update(chunk)
+                        downloaded += len(chunk)
 
-                    now = time.monotonic()
-                    if progress_callback and (now - last_emit >= 0.05 or downloaded == total_bytes):
-                        elapsed = max(now - start_time, 0.001)
-                        progress_callback(downloaded, total_bytes, downloaded / elapsed)
-                        last_emit = now
+                        now = time.monotonic()
+                        if progress_callback and (now - last_emit >= 0.05 or downloaded == total_bytes):
+                            elapsed = max(now - start_time, 0.001)
+                            progress_callback(downloaded, total_bytes, downloaded / elapsed)
+                            last_emit = now
+            finally:
+                cancel_watch_stop.set()
+                if cancel_closer is not None:
+                    unreg_fn = getattr(cancel_owner, "_unregister_cancel_closer", None)
+                    if callable(unreg_fn):
+                        unreg_fn(cancel_closer)
+                if cancel_watcher is not None:
+                    cancel_watcher.join(timeout=1.0)
 
             if progress_callback:
                 elapsed = max(time.monotonic() - start_time, 0.001)
@@ -230,13 +424,15 @@ def download_file_with_progress(
                 "sha256_verified": bool(normalized_sha256),
             }
     except (UpdateCancelledError, UpdateStepError):
-        _safe_remove(dest_path)
+        safe_remove_fn(dest_path)
         raise
     except urllib.error.HTTPError as e:
-        _safe_remove(dest_path)
+        safe_remove_fn(dest_path)
         raise UpdateStepError(1, f"Download failed with HTTP error {e.code}.") from e
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
-        _safe_remove(dest_path)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
+        safe_remove_fn(dest_path)
+        if cancel_check and cancel_check():
+            raise UpdateCancelledError("Download cancelled by user.") from e
         raise UpdateStepError(1, f"Download failed: {e}") from e
 
 
@@ -260,6 +456,9 @@ def replace_executable_safely(
     if not pe_ok:
         raise UpdateStepError(2, f"Staged update file is not a valid Windows executable: {pe_reason}")
 
+    safe_remove_fn = resolve_facade_attr("_safe_remove", _safe_remove)
+    clear_ro_fn = resolve_facade_attr("_clear_readonly_if_needed", _clear_readonly_if_needed)
+
     target_dir = os.path.dirname(os.path.abspath(target_exe))
     backup_exe = target_exe + ".old.bak"
 
@@ -272,9 +471,10 @@ def replace_executable_safely(
         staged_local = os.path.join(target_dir, f".{os.path.basename(target_exe)}.staged.tmp")
         try:
             shutil.copy2(downloaded_exe, staged_local)
+            clear_ro_fn(staged_local)
             created_local_copy = True
         except OSError as e:
-            _safe_remove(staged_local)
+            safe_remove_fn(staged_local)
             raise UpdateStepError(2, f"Could not stage update file in target directory: {e}") from e
 
     deadline = time.monotonic() + max_wait_seconds
@@ -285,7 +485,7 @@ def replace_executable_safely(
         nonlocal backup_holds_original
         if backup_holds_original and os.path.exists(backup_exe) and not os.path.exists(target_exe):
             try:
-                _clear_readonly_if_needed(backup_exe)
+                clear_ro_fn(backup_exe)
                 os.replace(backup_exe, target_exe)
                 backup_holds_original = False
                 return True
@@ -303,8 +503,8 @@ def replace_executable_safely(
             try:
                 if not backup_holds_original:
                     if os.path.exists(target_exe):
-                        _safe_remove(backup_exe)
-                        _clear_readonly_if_needed(target_exe)
+                        safe_remove_fn(backup_exe)
+                        clear_ro_fn(target_exe)
                         os.replace(target_exe, backup_exe)
                         backup_holds_original = True
                     elif os.path.exists(backup_exe):
@@ -320,9 +520,9 @@ def replace_executable_safely(
                     raise swap_err
 
                 if created_local_copy:
-                    _safe_remove(downloaded_exe)
+                    safe_remove_fn(downloaded_exe)
                 if not keep_backup:
-                    _safe_remove(backup_exe)
+                    safe_remove_fn(backup_exe)
                     return None
                 return backup_exe if (backup_holds_original and os.path.exists(backup_exe)) else None
             except PermissionError as e:
@@ -343,4 +543,4 @@ def replace_executable_safely(
             time.sleep(0.25)
     finally:
         if created_local_copy and os.path.exists(staged_local):
-            _safe_remove(staged_local)
+            safe_remove_fn(staged_local)

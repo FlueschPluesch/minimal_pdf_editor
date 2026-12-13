@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run this script to generate a single executable file for Minimal PDF Editor
+# Anchor to repository root regardless of caller's working directory
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# Run this script to generate a standalone build for Minimal PDF Editor
 UPGRADE_DEPS=0
 for arg in "$@"; do
     case "$arg" in
@@ -17,9 +21,15 @@ done
 
 echo "Setting up environment for Minimal PDF Editor..."
 
-# Check if python3 is installed BEFORE mutating version.json
+# Check if python3 (3.11+) is installed BEFORE mutating version.json
 if ! command -v python3 &> /dev/null; then
-    echo "Error: Python 3 is not installed or not in your PATH. Please install Python 3.10+ and try again." >&2
+    echo "Error: Python 3 is not installed or not in your PATH. Please install Python 3.11+ and try again." >&2
+    exit 1
+fi
+
+if ! python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"; then
+    FOUND_PY="$(python3 -c 'import sys; print("{0}.{1}".format(sys.version_info.major, sys.version_info.minor))' 2>/dev/null || echo 'unknown')"
+    echo "Error: Python 3.11+ is required by requirements.txt (found Python ${FOUND_PY}). Please install Python 3.11+ and try again." >&2
     exit 1
 fi
 
@@ -33,11 +43,17 @@ fi
 # shellcheck disable=SC1091
 source venv/bin/activate
 
-# Install pinned dependencies (opt-in upgrade via --upgrade-deps)
+if ! python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"; then
+    FOUND_VENV_PY="$(python3 -c 'import sys; print("{0}.{1}".format(sys.version_info.major, sys.version_info.minor))' 2>/dev/null || echo 'unknown')"
+    echo "Error: Virtual environment ./venv uses Python ${FOUND_VENV_PY}, but Python 3.11+ is required. Remove ./venv and re-run." >&2
+    exit 1
+fi
+
+# Install pinned dependencies (--upgrade-deps upgrades pip and eagerly refreshes transitive deps while honoring exact pins)
 if [ "$UPGRADE_DEPS" -eq 1 ]; then
-    echo "Upgrading dependencies from requirements.txt (--upgrade-deps)..."
+    echo "Upgrading pip and eagerly refreshing transitive dependencies from requirements.txt (--upgrade-deps; exact pins in requirements.txt remain fixed)..."
     python3 -m pip install --upgrade pip --quiet
-    python3 -m pip install --upgrade -r requirements.txt --quiet
+    python3 -m pip install --upgrade --upgrade-strategy eager -r requirements.txt --quiet
 else
     echo "Installing pinned dependencies from requirements.txt..."
     python3 -m pip install -r requirements.txt --quiet
@@ -55,9 +71,11 @@ if [ -f "icon.png" ]; then
     fi
 fi
 
-# Snapshot version.json so it is restored if PyInstaller fails
+# Snapshot version.json so it is restored if PyInstaller fails or is interrupted
 VERSION_BACKUP=""
 HAD_VERSION_FILE=0
+VERSION_MUTATED=0
+BUILD_SUCCEEDED=0
 if [ -f "version.json" ]; then
     HAD_VERSION_FILE=1
     VERSION_BACKUP="$(mktemp)"
@@ -65,9 +83,8 @@ if [ -f "version.json" ]; then
 fi
 
 restore_version_on_error() {
-    local exit_code=$?
-    if [ "$exit_code" -ne 0 ]; then
-        echo "Build failed; restoring previous version.json..." >&2
+    if [ "$VERSION_MUTATED" -eq 1 ] && [ "$BUILD_SUCCEEDED" -ne 1 ]; then
+        echo "Build did not complete; restoring previous version.json..." >&2
         if [ "$HAD_VERSION_FILE" -eq 1 ] && [ -n "$VERSION_BACKUP" ] && [ -f "$VERSION_BACKUP" ]; then
             cp "$VERSION_BACKUP" "version.json"
         elif [ "$HAD_VERSION_FILE" -eq 0 ]; then
@@ -79,8 +96,11 @@ restore_version_on_error() {
     fi
 }
 trap restore_version_on_error EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "Updating build version..."
+VERSION_MUTATED=1
 python3 - <<'PY'
 import datetime, json, os
 
@@ -92,7 +112,7 @@ if os.path.exists(path):
         v = {}
     if not v.get("version"):
         v["version"] = "V2.6.0"
-    v["build_number"] = int(v.get("build_number", 0)) + 1
+    v["build_number"] = int(v.get("build_number") or 0) + 1
     v["year"] = datetime.datetime.now().year
     msg = f"Release: {v['version']} | New Build Number: {v['build_number']}"
 else:
@@ -111,7 +131,20 @@ PY
 rm -f *.spec
 
 echo "Building Minimal PDF Editor executable..."
-PYINSTALLER_ARGS=("--noconfirm" "--onefile" "--windowed")
+if [ "$OS_NAME" = "Darwin" ]; then
+    # PyInstaller 6.x deprecates --onefile + --windowed on macOS (will error in v7.0)
+    PYINSTALLER_ARGS=("--noconfirm" "--onedir" "--windowed" "--noupx")
+else
+    PYINSTALLER_ARGS=("--noconfirm" "--onefile" "--windowed" "--noupx")
+fi
+
+PYINSTALLER_ARGS+=(
+    "--exclude-module" "PIL"
+    "--exclude-module" "numpy"
+    "--exclude-module" "onnxruntime"
+    "--exclude-module" "pymupdf_layout"
+    "--exclude-module" "pymupdf4llm"
+)
 
 if [ "$OS_NAME" = "Darwin" ]; then
     if [ -f "icon.icns" ]; then
@@ -136,4 +169,17 @@ PYINSTALLER_ARGS+=("main.py")
 
 python3 -m PyInstaller "${PYINSTALLER_ARGS[@]}"
 
-echo "Build complete! You can find the executable in the 'dist' folder."
+if [ "$OS_NAME" = "Darwin" ]; then
+    if [ ! -d "dist/Minimal_PDF_Editor.app" ]; then
+        echo "Error: Build finished but dist/Minimal_PDF_Editor.app was not produced." >&2
+        exit 1
+    fi
+else
+    if [ ! -f "dist/Minimal_PDF_Editor" ]; then
+        echo "Error: Build finished but dist/Minimal_PDF_Editor was not produced." >&2
+        exit 1
+    fi
+fi
+
+BUILD_SUCCEEDED=1
+echo "Build complete! You can find the output in the 'dist' folder."

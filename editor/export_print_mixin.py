@@ -2,6 +2,7 @@ from datetime import datetime
 import logging
 import os
 import re
+import secrets
 import tempfile
 
 import pymupdf as fitz
@@ -166,15 +167,15 @@ class ExportPrintMixin:
 
                 line_obj = hl.comment_line.line()
                 l_start = line_obj.p1()
-                l_end = line_obj.p2()
                 pdf_lx0 = l_start.x() / PDF_ZOOM
                 pdf_ly0 = (l_start.y() - hl_start_y) / PDF_ZOOM
-                pdf_lx1 = (
-                    min(l_end.x() / PDF_ZOOM, pdf_bx)
-                    if pdf_lx0 <= pdf_bx
-                    else max(l_end.x() / PDF_ZOOM, pdf_bx + pdf_bw)
-                )
-                pdf_ly1 = (l_end.y() - hl_start_y) / PDF_ZOOM
+                if pdf_lx0 < pdf_bx:
+                    pdf_lx1 = pdf_bx
+                elif pdf_lx0 > pdf_bx + pdf_bw:
+                    pdf_lx1 = pdf_bx + pdf_bw
+                else:
+                    pdf_lx1 = pdf_lx0
+                pdf_ly1 = pdf_ly0
 
                 comment_line_map[id(hl.comment_line)] = (
                     hl_pnum,
@@ -209,7 +210,8 @@ class ExportPrintMixin:
                 item_id = id(item)
                 if item_id in comment_line_map:
                     c_pnum, lp0, lp1, l_color = comment_line_map[item_id]
-                    out_doc[c_pnum].draw_line(lp0, lp1, color=l_color, width=1.5 / PDF_ZOOM)
+                    if abs(lp1.x - lp0.x) >= 1e-3 or abs(lp1.y - lp0.y) >= 1e-3:
+                        out_doc[c_pnum].draw_line(lp0, lp1, color=l_color, width=1.5 / PDF_ZOOM)
                     continue
 
                 if item_id in comment_box_map:
@@ -357,12 +359,20 @@ class ExportPrintMixin:
                         qc = item.color if isinstance(item.color, QColor) else QColor(item.color)
                         fitz_color = (qc.redF(), qc.greenF(), qc.blueF())
                         fill_color = fitz_color if getattr(item, "filled", False) else None
-                        width = getattr(item, "border_width", 3) * avg_scale / PDF_ZOOM
+                        raw_bw = float(getattr(item, "border_width", 3))
+                        if raw_bw <= 0.0:
+                            width = 1.0 / PDF_ZOOM
+                        else:
+                            stroke_scale = abs(scale_y) if item.type_str == "line" else min(abs(scale_x), abs(scale_y))
+                            if stroke_scale <= 0.0:
+                                stroke_scale = avg_scale if avg_scale > 0.0 else 1.0
+                            width = raw_bw * stroke_scale / PDF_ZOOM
 
-                        inner_x = pdf_x + (5 * scale_x / PDF_ZOOM)
-                        inner_y = pdf_y + (5 * scale_y / PDF_ZOOM)
-                        inner_w = 50 * scale_x / PDF_ZOOM
-                        inner_h = 50 * scale_y / PDF_ZOOM
+                        margin = float(getattr(item, "draw_margin", 5.0))
+                        inner_x = pdf_x + (margin * scale_x / PDF_ZOOM)
+                        inner_y = pdf_y + (margin * scale_y / PDF_ZOOM)
+                        inner_w = 50.0 * scale_x / PDF_ZOOM
+                        inner_h = 50.0 * scale_y / PDF_ZOOM
                         inner_rect = fitz.Rect(inner_x, inner_y, inner_x + inner_w, inner_y + inner_h)
 
                         if item.type_str == "rect":
@@ -373,15 +383,30 @@ class ExportPrintMixin:
                             p1 = fitz.Point(inner_rect.x0 + inner_w / 2, inner_rect.y0)
                             p2 = fitz.Point(inner_rect.x1, inner_rect.y1)
                             p3 = fitz.Point(inner_rect.x0, inner_rect.y1)
-                            page.draw_polygon([p1, p2, p3], color=fitz_color, fill=fill_color, width=width, morph=morph)
+                            page.draw_polyline(
+                                [p1, p2, p3],
+                                color=fitz_color,
+                                fill=fill_color,
+                                width=width,
+                                closePath=True,
+                                morph=morph,
+                            )
                         elif item.type_str == "line":
-                            p1 = fitz.Point(pdf_x + (5 * scale_x / PDF_ZOOM), pdf_y + (30 * scale_y / PDF_ZOOM))
-                            p2 = fitz.Point(pdf_x + (55 * scale_x / PDF_ZOOM), pdf_y + (30 * scale_y / PDF_ZOOM))
+                            line_y = pdf_y + ((margin + 25.0) * scale_y / PDF_ZOOM)
+                            p1 = fitz.Point(inner_x, line_y)
+                            p2 = fitz.Point(inner_x + inner_w, line_y)
                             page.draw_line(p1, p2, color=fitz_color, width=width, morph=morph)
                     elif item.type_str == "brush" and hasattr(item, "drawing_points"):
                         qc = item.color if isinstance(item.color, QColor) else QColor(item.color)
                         fitz_color = (qc.redF(), qc.greenF(), qc.blueF())
-                        width = getattr(item, "border_width", 3) * avg_scale / PDF_ZOOM
+                        raw_bw = float(getattr(item, "border_width", 3))
+                        if raw_bw <= 0.0:
+                            width = 1.0 / PDF_ZOOM
+                        else:
+                            stroke_scale = min(abs(scale_x), abs(scale_y))
+                            if stroke_scale <= 0.0:
+                                stroke_scale = avg_scale if avg_scale > 0.0 else 1.0
+                            width = raw_bw * stroke_scale / PDF_ZOOM
 
                         pdf_points = [
                             fitz.Point(pdf_x + (px * scale_x / PDF_ZOOM), pdf_y + (py * scale_y / PDF_ZOOM))
@@ -458,7 +483,36 @@ class ExportPrintMixin:
             os.makedirs(target_dir, exist_ok=True)
             fd, tmp_path = tempfile.mkstemp(prefix=".save_", suffix=".pdf.tmp", dir=target_dir)
             os.close(fd)
-            out_doc.save(tmp_path, garbage=4, deflate=True)
+            save_kwargs = {"garbage": 4, "deflate": True}
+            pdf_pw = getattr(self, "pdf_password", None)
+            enc_method = getattr(self, "pdf_encryption_method", None) or fitz.PDF_ENCRYPT_AES_256
+            enc_perms = getattr(self, "pdf_permissions", None)
+            auth_level = int(getattr(self, "pdf_auth_level", 0) or 0)
+            if pdf_pw:
+                owner_pw = pdf_pw if auth_level >= 4 else secrets.token_urlsafe(24)
+                save_kwargs.update(
+                    {
+                        "encryption": enc_method,
+                        "user_pw": pdf_pw,
+                        "owner_pw": owner_pw,
+                    }
+                )
+                if isinstance(enc_perms, int):
+                    save_kwargs["permissions"] = enc_perms
+            elif getattr(self, "pdf_owner_only_encrypted", False):
+                if bool((getattr(out_doc, "metadata", None) or {}).get("encryption")):
+                    save_kwargs["encryption"] = fitz.PDF_ENCRYPT_KEEP
+                else:
+                    save_kwargs.update(
+                        {
+                            "encryption": enc_method,
+                            "user_pw": "",
+                            "owner_pw": secrets.token_urlsafe(24),
+                        }
+                    )
+                    if isinstance(enc_perms, int):
+                        save_kwargs["permissions"] = enc_perms
+            out_doc.save(tmp_path, **save_kwargs)
             out_doc.close()
             out_doc = None
             os.replace(tmp_path, file_path)
@@ -499,8 +553,8 @@ class ExportPrintMixin:
         total_pages = len(self.page_rects)
         pr_range = printer.printRange()
         if pr_range == QPrinter.PrintRange.PageRange:
-            start_p = max(1, printer.fromPage()) if printer.fromPage() > 0 else 1
-            end_p = min(total_pages, printer.toPage()) if printer.toPage() > 0 else total_pages
+            start_p = min(total_pages, max(1, printer.fromPage())) if printer.fromPage() > 0 else 1
+            end_p = min(total_pages, max(1, printer.toPage())) if printer.toPage() > 0 else total_pages
             if start_p > end_p:
                 start_p, end_p = end_p, start_p
             page_indices = list(range(start_p - 1, end_p))

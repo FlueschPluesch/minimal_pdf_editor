@@ -4,6 +4,27 @@ import sys
 
 import pymupdf as fitz
 
+from editor.pdf_normalize import (
+    _PDF_NUM_RE,
+    _REFRESH_AP_ANNOT_TYPES,
+    _apply_post_remove_rotation_fixups,
+    _capture_page_annot_states,
+    _format_pdf_float_array,
+    _format_pdf_num,
+    _get_widget_mk_rotation,
+    _normalize_page_for_export,
+    _parse_pdf_float_array,
+    _promote_inline_page_annots,
+    _resolve_pdf_array_str,
+    _set_widget_mk_rotation,
+    _split_pdf_array_elements,
+    _transform_page_annots_after_normalize,
+    _transform_pdf_inklist,
+    _transform_pdf_point,
+    _transform_pdf_point_pairs,
+    _transform_pdf_rect_vals,
+)
+
 logger = logging.getLogger(__name__)
 
 _FONT_OBJ_CACHE = {}
@@ -43,11 +64,23 @@ def _find_font_file(candidates):
                 return direct
     if sys.platform != "win32":
         wanted = {c.lower() for c in candidates}
+        found = {}
         for base_dir in font_dirs:
             for root, _sub, files in os.walk(base_dir):
                 for fn in files:
-                    if fn.lower() in wanted:
-                        return os.path.join(root, fn)
+                    low = fn.lower()
+                    if low in wanted and low not in found:
+                        found[low] = os.path.join(root, fn)
+                        if len(found) == len(wanted):
+                            break
+                if len(found) == len(wanted):
+                    break
+            if len(found) == len(wanted):
+                break
+        for name in candidates:
+            hit = found.get(name.lower())
+            if hit:
+                return hit
     return None
 
 
@@ -193,7 +226,20 @@ def _ensure_page_font(page, font_obj, page_font_cache):
         return page_font_cache[key]
     buf = getattr(font_obj, "buffer", None)
     if buf:
-        reg_name = f"MPEF{len(page_font_cache)}"
+        used_key = ("_used_names", page.number)
+        used_names = page_font_cache.get(used_key)
+        if used_names is None:
+            try:
+                used_names = {str(f[4]).lstrip("/") for f in page.get_fonts() if len(f) > 4 and f[4]}
+            except Exception:
+                used_names = set()
+            page_font_cache[used_key] = used_names
+        idx = len(used_names)
+        reg_name = f"MPEF{idx}"
+        while reg_name in used_names:
+            idx += 1
+            reg_name = f"MPEF{idx}"
+        used_names.add(reg_name)
         page.insert_font(fontname=reg_name, fontbuffer=buf)
     else:
         reg_name = getattr(font_obj, "name", None) or "helv"
@@ -271,45 +317,17 @@ def _write_unicode_line(
                 pass
 
 
-def _normalize_page_for_export(page):
-    """Bake any /Rotate (90/180/270) into page contents while preserving non-zero CropBox bounds."""
-    orig_rot = page.rotation % 360
-    if orig_rot == 0:
-        return
-    orig_mb = fitz.Rect(page.mediabox)
-    orig_cb = fitz.Rect(page.cropbox)
-    has_custom_cb = (
-        abs(orig_cb.x0 - orig_mb.x0) > 1e-3
-        or abs(orig_cb.y0 - orig_mb.y0) > 1e-3
-        or abs(orig_cb.x1 - orig_mb.x1) > 1e-3
-        or abs(orig_cb.y1 - orig_mb.y1) > 1e-3
-    )
-    page.remove_rotation()
-    if has_custom_cb:
-        # Map original unrotated cropbox into the newly derotated MediaBox coordinate frame
-        if orig_rot == 90:
-            new_cb = fitz.Rect(
-                orig_mb.y1 - orig_cb.y1,
-                orig_cb.x0 - orig_mb.x0,
-                orig_mb.y1 - orig_cb.y0,
-                orig_cb.x1 - orig_mb.x0,
-            )
-        elif orig_rot == 180:
-            new_cb = fitz.Rect(
-                orig_mb.x1 - orig_cb.x1,
-                orig_mb.y1 - orig_cb.y1,
-                orig_mb.x1 - orig_cb.x0,
-                orig_mb.y1 - orig_cb.y0,
-            )
-        elif orig_rot == 270:
-            new_cb = fitz.Rect(
-                orig_cb.y0 - orig_mb.y0,
-                orig_mb.x1 - orig_cb.x1,
-                orig_cb.y1 - orig_mb.y0,
-                orig_mb.x1 - orig_cb.x0,
-            )
-        else:
-            new_cb = orig_cb
-        new_cb = new_cb & page.mediabox
-        if not new_cb.is_empty and new_cb.width > 0 and new_cb.height > 0:
-            page.set_cropbox(new_cb)
+def detect_pdf_encryption_method(pdf_doc) -> int:
+    """Detect the PyMuPDF PDF_ENCRYPT_* algorithm constant from an authenticated document's metadata."""
+    meta = getattr(pdf_doc, "metadata", None) or {}
+    enc = str(meta.get("encryption") or "").upper()
+    if "AES" in enc and "256" in enc:
+        return fitz.PDF_ENCRYPT_AES_256
+    if "AES" in enc and "128" in enc:
+        return fitz.PDF_ENCRYPT_AES_128
+    if "RC4" in enc and "128" in enc:
+        return fitz.PDF_ENCRYPT_RC4_128
+    if "RC4" in enc and "40" in enc:
+        return fitz.PDF_ENCRYPT_RC4_40
+    return fitz.PDF_ENCRYPT_AES_256
+

@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -61,17 +62,32 @@ def get_update_sessions_base_dir() -> str:
     return os.path.join(get_app_local_data_dir(create=False), "update_sessions")
 
 
+def _has_unsafe_path_chars_or_traversal(path: object) -> bool:
+    """Return True if path is invalid, contains ASCII control chars, or contains '..' segments."""
+    if not path or not isinstance(path, str):
+        return True
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return True
+    if ".." in re.split(r"[\\/]", path):
+        return True
+    return False
+
+
 def _is_direct_safe_child_dir(path: str, base_dir: str, required_prefix: str) -> bool:
-    if not path or not isinstance(path, str) or "\x00" in path:
+    if _has_unsafe_path_chars_or_traversal(path):
         return False
+    is_link_fn = resolve_facade_attr("_is_reparse_or_link", _is_reparse_or_link)
     try:
         raw_abs = os.path.abspath(path)
-        if _is_reparse_or_link(base_dir) or _is_reparse_or_link(raw_abs):
+        if is_link_fn(base_dir) or is_link_fn(path) or is_link_fn(raw_abs):
             return False
         if os.path.lexists(raw_abs) and not os.path.isdir(raw_abs):
             return False
         base_real = os.path.normcase(os.path.realpath(base_dir))
+        raw_real = os.path.normcase(os.path.realpath(path))
         cand_real = os.path.normcase(os.path.realpath(raw_abs))
+        if raw_real != cand_real:
+            return False
         parent_real = os.path.dirname(cand_real)
         if parent_real != base_real:
             return False
@@ -98,18 +114,25 @@ def is_safe_update_session_dir(path: str) -> bool:
 
 def is_safe_update_ack_path(path: str) -> bool:
     """Validate that path is a non-link simple filename directly inside a safe updater run_* dir."""
-    if not path or not isinstance(path, str) or "\x00" in path:
+    if _has_unsafe_path_chars_or_traversal(path):
         return False
+    is_link_fn = resolve_facade_attr("_is_reparse_or_link", _is_reparse_or_link)
     try:
         raw_abs = os.path.abspath(path)
-        if _is_reparse_or_link(raw_abs):
+        if is_link_fn(path) or is_link_fn(raw_abs):
             return False
         if os.path.lexists(raw_abs) and os.path.isdir(raw_abs):
+            return False
+        raw_real = os.path.normcase(os.path.realpath(path))
+        abs_real = os.path.normcase(os.path.realpath(raw_abs))
+        if raw_real != abs_real:
             return False
         norm = os.path.normpath(raw_abs)
         parent = os.path.dirname(norm)
         name = os.path.basename(norm)
         if not name or name in (".", "..") or "/" in name or "\\" in name:
+            return False
+        if os.path.dirname(raw_real) != os.path.normcase(os.path.realpath(parent)):
             return False
         return resolve_facade_attr("is_safe_updater_run_dir", is_safe_updater_run_dir)(parent)
     except OSError:
@@ -347,7 +370,7 @@ def is_file_writable_unlocked(file_path: str) -> bool:
     """Return True if file_path does not exist or can be opened for read/write."""
     if not os.path.exists(file_path):
         return True
-    _clear_readonly_if_needed(file_path)
+    resolve_facade_attr("_clear_readonly_if_needed", _clear_readonly_if_needed)(file_path)
     try:
         with open(file_path, "r+b"):
             return True
@@ -412,12 +435,15 @@ def wait_for_pids_to_exit(
     pids_exited_at: Optional[float] = None
     notified_other_instance = False
     writable_check = resolve_facade_attr("is_file_writable_unlocked", is_file_writable_unlocked)
+    tracked_alive_fn = resolve_facade_attr(
+        "_is_tracked_process_still_alive", _is_tracked_process_still_alive
+    )
 
     while True:
         if cancel_check and cancel_check():
             raise UpdateCancelledError("Update cancelled while waiting for app to close.")
 
-        still_alive = [e for e in tracked if _is_tracked_process_still_alive(e)]
+        still_alive = [e for e in tracked if tracked_alive_fn(e)]
         if not still_alive:
             if not target_exe or writable_check(target_exe):
                 return True
@@ -481,24 +507,68 @@ def launch_updated_app(
     )
 
 
-def cleanup_stale_update_sessions(max_age_seconds: float = 86400.0):
-    """Best-effort cleanup of abandoned update session folders in LOCALAPPDATA."""
-    base = get_update_sessions_base_dir()
-    if _is_reparse_or_link(base) or not os.path.isdir(base):
+def _rmtree_readonly_safe(path: str) -> None:
+    """Best-effort recursive removal clearing read-only attributes on Windows."""
+    if not path or not os.path.exists(path):
         return
+    clear_ro = resolve_facade_attr("_clear_readonly_if_needed", _clear_readonly_if_needed)
+
+    def _handle_exc(func, p, exc):
+        clear_ro(p)
+        try:
+            func(p)
+        except OSError:
+            pass
+
+    try:
+        shutil.rmtree(path, onexc=_handle_exc)
+    except TypeError:
+        shutil.rmtree(path, onerror=lambda f, p, ei: _handle_exc(f, p, ei[1]))
+    except OSError:
+        pass
+
+
+def _normalized_dir_set(path: Optional[str]) -> set:
+    if not path or not isinstance(path, str):
+        return set()
+    res = set()
+    try:
+        res.add(os.path.normcase(os.path.abspath(path)))
+    except OSError:
+        pass
+    try:
+        res.add(os.path.normcase(os.path.realpath(path)))
+    except OSError:
+        pass
+    return res
+
+
+def cleanup_stale_update_sessions(
+    max_age_seconds: float = 86400.0,
+    exclude_dir: Optional[str] = None,
+):
+    """Best-effort cleanup of abandoned update session folders in LOCALAPPDATA."""
+    base = resolve_facade_attr("get_update_sessions_base_dir", get_update_sessions_base_dir)()
+    is_link_fn = resolve_facade_attr("_is_reparse_or_link", _is_reparse_or_link)
+    safe_sess_fn = resolve_facade_attr("is_safe_update_session_dir", is_safe_update_session_dir)
+    if is_link_fn(base) or not os.path.isdir(base):
+        return
+    excluded = _normalized_dir_set(exclude_dir)
     now = time.time()
     try:
         for name in os.listdir(base):
             if not name.startswith("session_"):
                 continue
             path = os.path.join(base, name)
-            if _is_reparse_or_link(path) or not os.path.isdir(path):
+            if is_link_fn(path) or not os.path.isdir(path):
                 continue
-            if not is_safe_update_session_dir(path):
+            if excluded and (_normalized_dir_set(path) & excluded):
+                continue
+            if not safe_sess_fn(path):
                 continue
             try:
                 if now - os.path.getmtime(path) >= max_age_seconds:
-                    shutil.rmtree(path, ignore_errors=True)
+                    _rmtree_readonly_safe(path)
             except OSError:
                 pass
     except OSError:
@@ -508,30 +578,44 @@ def cleanup_stale_update_sessions(max_age_seconds: float = 86400.0):
 def cleanup_stale_updater_dirs(
     max_age_seconds: float = 3600.0,
     session_max_age_seconds: float = 86400.0,
+    exclude_updater_dir: Optional[str] = None,
+    exclude_session_dir: Optional[str] = None,
 ):
     """Best-effort cleanup of abandoned updater staging folders and stale update sessions."""
-    base = get_updater_base_dir()
-    if not _is_reparse_or_link(base) and os.path.isdir(base):
+    base = resolve_facade_attr("get_updater_base_dir", get_updater_base_dir)()
+    is_link_fn = resolve_facade_attr("_is_reparse_or_link", _is_reparse_or_link)
+    safe_run_fn = resolve_facade_attr("is_safe_updater_run_dir", is_safe_updater_run_dir)
+    if not is_link_fn(base) and os.path.isdir(base):
+        excluded = _normalized_dir_set(exclude_updater_dir)
         now = time.time()
         try:
             for name in os.listdir(base):
                 if not name.startswith("run_"):
                     continue
                 path = os.path.join(base, name)
-                if _is_reparse_or_link(path) or not os.path.isdir(path):
+                if is_link_fn(path) or not os.path.isdir(path):
                     continue
-                if not is_safe_updater_run_dir(path):
+                if excluded and (_normalized_dir_set(path) & excluded):
+                    continue
+                if not safe_run_fn(path):
                     continue
                 try:
                     if now - os.path.getmtime(path) >= max_age_seconds:
-                        shutil.rmtree(path, ignore_errors=True)
+                        _rmtree_readonly_safe(path)
                 except OSError:
                     pass
         except OSError:
             pass
-    resolve_facade_attr("cleanup_stale_update_sessions", cleanup_stale_update_sessions)(
-        max_age_seconds=session_max_age_seconds
+    cleanup_sessions_fn = resolve_facade_attr(
+        "cleanup_stale_update_sessions", cleanup_stale_update_sessions
     )
+    if exclude_session_dir is not None:
+        cleanup_sessions_fn(
+            max_age_seconds=session_max_age_seconds,
+            exclude_dir=exclude_session_dir,
+        )
+    else:
+        cleanup_sessions_fn(max_age_seconds=session_max_age_seconds)
 
 
 def _create_windows_job_for_process(proc: subprocess.Popen):
@@ -580,8 +664,46 @@ def _close_windows_job(job_handle) -> None:
         pass
 
 
+def _is_valid_windows_sysroot(sys_root: str) -> bool:
+    """Validate SystemRoot is a clean local absolute directory (never UNC, device, traversal, or ADS)."""
+    if _has_unsafe_path_chars_or_traversal(sys_root):
+        return False
+    slash_norm = sys_root.replace("/", "\\")
+    if slash_norm.startswith(("\\\\", "\\??\\")):
+        return False
+    is_win_drive_abs = bool(re.match(r"^[A-Za-z]:[\\/]", sys_root))
+    if os.name == "nt":
+        if not is_win_drive_abs:
+            return False
+        if ":" in sys_root[2:]:
+            return False
+    else:
+        if not (os.path.isabs(sys_root) or is_win_drive_abs):
+            return False
+        if ":" in (sys_root[2:] if is_win_drive_abs else sys_root):
+            return False
+    return True
+
+
+def _get_windows_taskkill_path() -> Optional[str]:
+    """Return verified absolute path to Windows System32\\taskkill.exe, or None (never bare 'taskkill')."""
+    if sys.platform != "win32":
+        return None
+    raw_sys_root = (os.environ.get("SystemRoot") or r"C:\Windows").strip()
+    sys_root = os.path.normpath(
+        raw_sys_root if _is_valid_windows_sysroot(raw_sys_root) else r"C:\Windows"
+    )
+    is_link_fn = resolve_facade_attr("_is_reparse_or_link", _is_reparse_or_link)
+    sys32_dir = os.path.join(sys_root, "System32")
+    candidate = os.path.join(sys32_dir, "taskkill.exe")
+    if is_link_fn(sys_root) or is_link_fn(sys32_dir) or is_link_fn(candidate):
+        return None
+    return candidate if os.path.isfile(candidate) else None
+
+
 def _terminate_process_tree(proc: subprocess.Popen, job_handle=None) -> None:
     """Terminate spawned updater bootloader AND all child processes cleanly before cleaning staging dirs."""
+    job_terminated = False
     if job_handle and sys.platform == "win32":
         try:
             import ctypes
@@ -590,21 +712,35 @@ def _terminate_process_tree(proc: subprocess.Popen, job_handle=None) -> None:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
             kernel32.TerminateJobObject.restype = wintypes.BOOL
-            kernel32.TerminateJobObject(job_handle, 1)
+            job_terminated = bool(kernel32.TerminateJobObject(job_handle, 1))
         except Exception:
             pass
+        if job_terminated:
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
 
-    if sys.platform == "win32" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 0:
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception:
-            pass
+    if (
+        sys.platform == "win32"
+        and not (job_terminated and proc.poll() is not None)
+        and isinstance(getattr(proc, "pid", None), int)
+        and not isinstance(proc.pid, bool)
+        and proc.pid > 0
+    ):
+        taskkill_exe = _get_windows_taskkill_path()
+        if taskkill_exe:
+            try:
+                subprocess.run(
+                    [taskkill_exe, "/PID", str(proc.pid), "/T", "/F"],
+                    executable=taskkill_exe,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception:
+                pass
 
     if proc.poll() is None:
         try:

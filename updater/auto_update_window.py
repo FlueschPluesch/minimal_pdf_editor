@@ -3,6 +3,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 from typing import Optional
 
 from PyQt6.QtCore import QTimer
@@ -31,9 +32,35 @@ from updater.constants import (
 from updater.download_replace import _safe_remove, replace_executable_safely
 from updater.github_client import format_bytes, open_url_in_browser
 from updater.launcher import validate_updater_manifest
-from updater.process_utils import _clear_readonly_if_needed, launch_updated_app
+from updater.process_utils import (
+    _clear_readonly_if_needed,
+    _is_reparse_or_link,
+    is_safe_update_ack_path,
+    launch_updated_app,
+)
 
 logger = logging.getLogger(__name__)
+
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MB ceiling for updater manifest JSON
+
+
+def _replace_with_retry(src: str, dst: str, max_wait_seconds: float = 5.0) -> None:
+    """Atomically replace dst with src, retrying briefly on transient Windows AV/process locks."""
+    clear_ro = resolve_facade_attr("_clear_readonly_if_needed", _clear_readonly_if_needed)
+    deadline = time.monotonic() + max_wait_seconds
+    last_err = None
+    while True:
+        try:
+            if os.path.exists(dst):
+                clear_ro(dst)
+            clear_ro(src)
+            os.replace(src, dst)
+            return
+        except OSError as e:
+            last_err = e
+            if time.monotonic() >= deadline:
+                raise last_err
+            time.sleep(0.1)
 
 
 class AutoUpdateWindow(QDialog):
@@ -357,19 +384,33 @@ class AutoUpdateWindow(QDialog):
             self._auto_close_timer.start(self.auto_close_ms)
 
     def _retry_update(self):
-        # If Step 3 already replaced target_exe before Step 4 failed, restore .old.bak first
-        # so the retry starts from the original executable without overwriting the good backup.
+        # If Step 3 already replaced target_exe before Step 4 failed, roll back .old.bak first
+        # so the retry never deletes/overwrites the original good backup with a broken binary.
         target_exe = self.manifest.get("target_exe")
         backup_candidate = self._backup_exe_path or ((target_exe + ".old.bak") if target_exe else None)
-        if self._step3_replaced and target_exe and backup_candidate and os.path.exists(backup_candidate):
+        if self._step3_replaced and target_exe:
+            if not backup_candidate or not os.path.exists(backup_candidate):
+                QMessageBox.critical(
+                    self,
+                    "Retry Aborted",
+                    "Cannot retry safely because the previous version backup (.old.bak) is missing.\n"
+                    "Click 'Restore Previous App' or download the release manually from GitHub.",
+                )
+                return
             try:
-                _clear_readonly_if_needed(target_exe)
-                _clear_readonly_if_needed(backup_candidate)
-                os.replace(backup_candidate, target_exe)
+                _replace_with_retry(backup_candidate, target_exe, max_wait_seconds=5.0)
                 self._step3_replaced = False
                 self._backup_exe_path = None
             except OSError as e:
-                logger.warning(f"Could not roll back backup before retry: {e}")
+                logger.error(f"Could not roll back backup before retry: {e}")
+                QMessageBox.critical(
+                    self,
+                    "Retry Aborted",
+                    f"Could not restore the previous executable before retrying (file may be locked):\n{e}\n\n"
+                    "Your previous version backup (.old.bak) has been preserved. "
+                    "Close any lingering processes and try again.",
+                )
+                return
         self.lbl_header.setText("Updating Minimal PDF Editor")
         self.lbl_header.setStyleSheet("font-size: 17px; font-weight: bold; color: #ffffff;")
         self._start_worker()
@@ -386,20 +427,20 @@ class AutoUpdateWindow(QDialog):
             )
             return
 
-        # If Step 3 already replaced target_exe (e.g. Step 4 launch failed), roll back to the
-        # previous binary from .old.bak (or our updater_exe copy) BEFORE relaunching!
+        # If Step 3 already replaced target_exe or target_exe is missing, roll back from
+        # .old.bak (or updater_exe / running frozen exe) BEFORE relaunching!
         backup_candidate = self._backup_exe_path or (target_exe + ".old.bak")
-        if self._step3_replaced or (not os.path.exists(target_exe) and os.path.exists(backup_candidate)):
+        if self._step3_replaced or not os.path.exists(target_exe):
             rollback_src = None
             is_temp_copy = False
             if os.path.exists(backup_candidate):
                 rollback_src = backup_candidate
-            elif updater_dir:
+            if not rollback_src and updater_dir:
                 updater_copy = os.path.join(updater_dir, "Minimal_PDF_Editor_Updater.exe")
                 if os.path.exists(updater_copy):
                     rollback_src = updater_copy
                     is_temp_copy = True
-            elif getattr(sys, "frozen", False) and os.path.exists(sys.executable):
+            if not rollback_src and getattr(sys, "frozen", False) and os.path.exists(sys.executable):
                 rollback_src = sys.executable
                 is_temp_copy = True
 
@@ -411,21 +452,22 @@ class AutoUpdateWindow(QDialog):
                 )
                 return
 
+            clear_ro_fn = resolve_facade_attr("_clear_readonly_if_needed", _clear_readonly_if_needed)
+            safe_remove_fn = resolve_facade_attr("_safe_remove", _safe_remove)
             try:
                 if is_temp_copy:
                     # Copy updater binary to a temp staged file in target dir so we don't move our running exe
                     target_dir = os.path.dirname(os.path.abspath(target_exe))
                     staged_rb = os.path.join(target_dir, f".{os.path.basename(target_exe)}.rollback.tmp")
                     shutil.copy2(rollback_src, staged_rb)
+                    clear_ro_fn(staged_rb)
                     try:
                         replace_fn = resolve_facade_attr("replace_executable_safely", replace_executable_safely)
                         replace_fn(target_exe, staged_rb, max_wait_seconds=10.0, keep_backup=False)
                     finally:
-                        _safe_remove(staged_rb)
+                        safe_remove_fn(staged_rb)
                 else:
-                    _clear_readonly_if_needed(target_exe)
-                    _clear_readonly_if_needed(rollback_src)
-                    os.replace(rollback_src, target_exe)
+                    _replace_with_retry(rollback_src, target_exe, max_wait_seconds=10.0)
                 self._step3_replaced = False
                 self._backup_exe_path = None
             except Exception as e:
@@ -575,10 +617,15 @@ class AutoUpdateWindow(QDialog):
 
 def run_updater_mode(manifest_path: str, icon_path: Optional[str] = None) -> int:
     """Entry point when Minimal_PDF_Editor.exe is launched with --updater <manifest_path>."""
-    app = QApplication(sys.argv)
-    fusion = QStyleFactory.create("Fusion")
-    if fusion is not None:
-        app.setStyle(fusion)
+    app = QApplication.instance() or QApplication(sys.argv)
+    current_style = app.style()
+    current_style_name = current_style.objectName().lower() if current_style is not None else ""
+    base_style = current_style.baseStyle() if hasattr(current_style, "baseStyle") else None
+    base_style_name = base_style.objectName().lower() if base_style is not None else ""
+    if current_style_name != "fusion" and base_style_name != "fusion":
+        fusion = QStyleFactory.create("Fusion")
+        if fusion is not None:
+            app.setStyle(fusion)
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window, QColor("#1e1e1e"))
     pal.setColor(QPalette.ColorRole.WindowText, QColor("#cccccc"))
@@ -599,14 +646,37 @@ def run_updater_mode(manifest_path: str, icon_path: Optional[str] = None) -> int
             icon = candidate
             app.setWindowIcon(icon)
 
-    if not os.path.exists(manifest_path):
+    is_link_fn = resolve_facade_attr("_is_reparse_or_link", _is_reparse_or_link)
+    safe_ack_fn = resolve_facade_attr("is_safe_update_ack_path", is_safe_update_ack_path)
+
+    if not manifest_path or not isinstance(manifest_path, str) or "\x00" in manifest_path:
+        logger.error("Updater manifest path is missing or invalid.")
+        QMessageBox.critical(None, "Update Error", "Invalid update manifest path.")
+        return 1
+
+    if is_link_fn(manifest_path) or is_link_fn(os.path.abspath(manifest_path)):
+        logger.error(f"Refused symlink/junction updater manifest: {manifest_path}")
+        QMessageBox.critical(None, "Update Error", f"Invalid update manifest path:\n{manifest_path}")
+        return 1
+
+    if getattr(sys, "frozen", False) and not safe_ack_fn(manifest_path):
+        logger.error(f"Refused updater manifest outside safe run dir: {manifest_path}")
+        QMessageBox.critical(None, "Update Error", f"Disallowed update manifest location:\n{manifest_path}")
+        return 1
+
+    if not os.path.isfile(manifest_path):
         logger.error(f"Updater manifest not found: {manifest_path}")
         QMessageBox.critical(None, "Update Error", f"Update manifest not found:\n{manifest_path}")
         return 1
 
     try:
+        if os.path.getsize(manifest_path) > MAX_MANIFEST_BYTES:
+            raise ValueError(f"Update manifest exceeds maximum allowed size ({MAX_MANIFEST_BYTES} bytes).")
         with open(manifest_path, "r", encoding="utf-8") as f:
-            raw_manifest = json.load(f)
+            raw_text = f.read(MAX_MANIFEST_BYTES + 1)
+        if len(raw_text.encode("utf-8")) > MAX_MANIFEST_BYTES:
+            raise ValueError(f"Update manifest exceeds maximum allowed size ({MAX_MANIFEST_BYTES} bytes).")
+        raw_manifest = json.loads(raw_text)
         validate_fn = resolve_facade_attr("validate_updater_manifest", validate_updater_manifest)
         manifest = validate_fn(raw_manifest, strict_paths=True)
     except Exception as e:

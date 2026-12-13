@@ -1,5 +1,5 @@
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
+from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QWheelEvent
 from PyQt6.QtWidgets import (
     QGraphicsRectItem,
     QGraphicsView,
@@ -16,9 +16,9 @@ class FloatingMenu(QWidget):
     def __init__(self, editor):
         super().__init__(editor.view)
         self.editor = editor
-        self.layout = QHBoxLayout(self)
-        self.layout.setContentsMargins(4, 4, 4, 4)
-        self.layout.setSpacing(4)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(4, 4, 4, 4)
+        self._layout.setSpacing(4)
         self.setStyleSheet("""
             QWidget {
                 background-color: #252526;
@@ -39,27 +39,27 @@ class FloatingMenu(QWidget):
         self.btn_comment = QPushButton("💬")
         self.btn_comment.setToolTip("Add/Edit Comment")
         self.btn_comment.clicked.connect(self.editor.add_comment_to_selected)
-        self.layout.addWidget(self.btn_comment)
+        self._layout.addWidget(self.btn_comment)
 
         self.btn_color = QPushButton("🎨")
         self.btn_color.setToolTip("Change Color")
         self.btn_color.clicked.connect(self.editor.change_selected_color)
-        self.layout.addWidget(self.btn_color)
+        self._layout.addWidget(self.btn_color)
 
         self.btn_fill = QPushButton("🟩")
         self.btn_fill.setToolTip("Toggle Fill")
         self.btn_fill.clicked.connect(self.editor.toggle_selected_fill)
-        self.layout.addWidget(self.btn_fill)
+        self._layout.addWidget(self.btn_fill)
 
         self.btn_duplicate = QPushButton("📋")
         self.btn_duplicate.setToolTip("Duplicate Item (Copy)")
         self.btn_duplicate.clicked.connect(self.editor.duplicate_selected)
-        self.layout.addWidget(self.btn_duplicate)
+        self._layout.addWidget(self.btn_duplicate)
 
         self.btn_delete = QPushButton("🗑️")
         self.btn_delete.setToolTip("Delete Item")
         self.btn_delete.clicked.connect(self.editor.delete_selected)
-        self.layout.addWidget(self.btn_delete)
+        self._layout.addWidget(self.btn_delete)
 
         for btn in (self.btn_comment, self.btn_color, self.btn_fill, self.btn_duplicate, self.btn_delete):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -160,6 +160,19 @@ class SearchLineEdit(QLineEdit):
         super().__init__()
         self.parent_editor = parent_editor
 
+    def event(self, event):
+        if event.type() == QEvent.Type.ShortcutOverride:
+            if event.matches(QKeySequence.StandardKey.Undo) and not self.isUndoAvailable():
+                event.ignore()
+                return False
+            if (
+                event.matches(QKeySequence.StandardKey.Redo)
+                or (event.key() == Qt.Key.Key_Y and event.modifiers() == Qt.KeyboardModifier.ControlModifier)
+            ) and not self.isRedoAvailable():
+                event.ignore()
+                return False
+        return super().event(event)
+
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
             self.clear()
@@ -200,9 +213,15 @@ class PDFGraphicsView(QGraphicsView):
 
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
+        if not self.parent_editor:
+            return
         scene_pos = self.mapToScene(event.pos())
 
         if self.parent_editor.current_tool == "brush" and getattr(self.parent_editor, "is_drawing", False):
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                self.parent_editor.cancel_in_progress_drag()
+                event.accept()
+                return
             self.parent_editor.continue_drawing(scene_pos)
             event.accept()
             return
@@ -211,6 +230,10 @@ class PDFGraphicsView(QGraphicsView):
             self.parent_editor.current_tool == "highlight"
             and getattr(self.parent_editor, "highlight_drag_start", None) is not None
         ):
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                self.parent_editor.cancel_in_progress_drag()
+                event.accept()
+                return
             self.parent_editor.update_highlight_preview(scene_pos)
             event.accept()
             return
@@ -225,6 +248,11 @@ class PDFGraphicsView(QGraphicsView):
                     scene_pos.x() - (rect.width() * scale) / 2,
                     scene_pos.y() - (rect.height() * scale) / 2,
                 )
+
+    def focusOutEvent(self, event):
+        if self.parent_editor and hasattr(self.parent_editor, "cancel_in_progress_drag"):
+            self.parent_editor.cancel_in_progress_drag()
+        super().focusOutEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -250,7 +278,7 @@ class PDFGraphicsView(QGraphicsView):
             super().wheelEvent(event)
 
     def mousePressEvent(self, event):
-        if self.parent_editor.current_tool:
+        if self.parent_editor and self.parent_editor.current_tool:
             if event.button() == Qt.MouseButton.LeftButton:
                 scene_pos = self.mapToScene(event.pos())
                 if self.parent_editor.current_tool == "brush":
@@ -266,6 +294,12 @@ class PDFGraphicsView(QGraphicsView):
                 event.accept()
                 return
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self.parent_editor and self.parent_editor.current_tool:
+            self.mousePressEvent(event)
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self.parent_editor.current_tool == "brush" and getattr(self.parent_editor, "is_drawing", False):

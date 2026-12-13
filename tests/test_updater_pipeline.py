@@ -19,6 +19,7 @@ if _TESTS_DIR not in sys.path:
 from updater_test_helpers import (
     _LocalTestServer,
     _create_sample_pdf_bytes,
+    _env_isolation,
     _get_qapp,
     _make_minimal_pe,
     _process_events_until,
@@ -33,6 +34,12 @@ from PyQt6.QtGui import QColor, QPixmap
 class TestAutoUpdateWindowPipeline(unittest.TestCase):
     def setUp(self):
         _get_qapp()
+        _env_isolation.reset_isolated_qsettings()
+        self.addCleanup(_env_isolation.reset_isolated_qsettings)
+
+    def _track_widget(self, widget):
+        self.addCleanup(_env_isolation.destroy_qt_widget, widget)
+        return widget
 
     def test_graphical_auto_update_all_four_steps(self):
         new_exe_bytes = _make_minimal_pe(b"NEW_RELEASE_EXE_CONTENT" * 2000)
@@ -50,68 +57,79 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             session_dir = os.path.join(tmp, "session")
             os.makedirs(session_dir, exist_ok=True)
 
-            # Real short-lived child process acting as the "closing main app"
-            dummy_app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+            # Deterministic child process acting as the "closing main app" (exits when stdin closes)
+            dummy_app = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                stdin=subprocess.PIPE,
+            )
+            try:
+                manifest = {
+                    "target_exe": target_exe,
+                    "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
+                    "asset_name": "Minimal_PDF_Editor.exe",
+                    "expected_size": len(new_exe_bytes),
+                    "expected_sha256": new_sha,
+                    "current_version": "V2.5.0",
+                    "new_version": "V2.6.0",
+                    "release_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/tag/V2.6.0",
+                    "pids_to_wait": [dummy_app.pid],
+                    "session_dir": session_dir,
+                    "ready_file": ready_file,
+                    "ack_file": ack_file,
+                    "updater_dir": tmp,
+                    "allow_insecure_local": True,
+                    "visual_pause_seconds": 0.05,
+                    "restart_ack_timeout_seconds": 5.0,
+                }
 
-            manifest = {
-                "target_exe": target_exe,
-                "download_url": f"{srv.base_url}/Minimal_PDF_Editor.exe",
-                "asset_name": "Minimal_PDF_Editor.exe",
-                "expected_size": len(new_exe_bytes),
-                "expected_sha256": new_sha,
-                "current_version": "V2.5.0",
-                "new_version": "V2.6.0",
-                "release_url": "https://github.com/FlueschPluesch/minimal_pdf_editor/releases/tag/V2.6.0",
-                "pids_to_wait": [dummy_app.pid],
-                "session_dir": session_dir,
-                "ready_file": ready_file,
-                "ack_file": ack_file,
-                "updater_dir": tmp,
-                "allow_insecure_local": True,
-                "visual_pause_seconds": 0.05,
-                "restart_ack_timeout_seconds": 5.0,
-            }
+                launched_cmds = []
 
-            launched_cmds = []
+                def fake_launch(exe, session_dir=None, ack_file=None, cleanup_dir=None):
+                    launched_cmds.append((exe, session_dir, ack_file, cleanup_dir))
+                    # Simulate newly launched app writing ack_file after restoring session
+                    if ack_file:
+                        with open(ack_file, "w", encoding="utf-8") as af:
+                            af.write("restored")
+                    dummy_restarted = mock.MagicMock()
+                    dummy_restarted.poll.return_value = None
+                    return dummy_restarted
 
-            def fake_launch(exe, session_dir=None, ack_file=None, cleanup_dir=None):
-                launched_cmds.append((exe, session_dir, ack_file, cleanup_dir))
-                # Simulate newly launched app writing ack_file after restoring session
-                if ack_file:
-                    with open(ack_file, "w", encoding="utf-8") as af:
-                        af.write("restored")
-                dummy_restarted = mock.MagicMock()
-                dummy_restarted.poll.return_value = None
-                return dummy_restarted
+                with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch):
+                    win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
+                    win.show()
+                    # Wait until updater signals readiness / starts Step 1, then release dummy_app cleanly
+                    self.assertTrue(_process_events_until(lambda: os.path.exists(ready_file), timeout=5.0))
+                    dummy_app.stdin.close()
+                    done = _process_events_until(lambda: win._finished, timeout=15.0)
+                    self.assertTrue(done, "AutoUpdateWindow did not finish in time")
 
-            with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch):
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
-                win.show()
-                done = _process_events_until(lambda: win._finished, timeout=15.0)
-                self.assertTrue(done, "AutoUpdateWindow did not finish in time")
+                    # Verify ready_file was written
+                    self.assertTrue(os.path.exists(ready_file))
 
-                # Verify ready_file was written
-                self.assertTrue(os.path.exists(ready_file))
+                    # Verify all 4 graphical step rows finished cleanly
+                    for i, row in enumerate(win.step_rows):
+                        self.assertEqual(row.state, "done", f"Step {i} state was {row.state}: {row.lbl_detail.text()}")
+                    self.assertEqual(win.progress_bar.value(), 100)
+                    self.assertIn("Update Complete", win.lbl_header.text())
 
-                # Verify all 4 graphical step rows finished cleanly
-                for i, row in enumerate(win.step_rows):
-                    self.assertEqual(row.state, "done", f"Step {i} state was {row.state}: {row.lbl_detail.text()}")
-                self.assertEqual(win.progress_bar.value(), 100)
-                self.assertIn("Update Complete", win.lbl_header.text())
+                    # Verify executable was actually replaced with exact downloaded bytes
+                    with open(target_exe, "rb") as f:
+                        self.assertEqual(f.read(), new_exe_bytes)
 
-                # Verify executable was actually replaced with exact downloaded bytes
-                with open(target_exe, "rb") as f:
-                    self.assertEqual(f.read(), new_exe_bytes)
+                    # Verify relaunch passed session_dir, ack_file, cleanup_dir
+                    self.assertEqual(len(launched_cmds), 1)
+                    self.assertEqual(launched_cmds[0][0], target_exe)
+                    self.assertEqual(launched_cmds[0][1], session_dir)
+                    self.assertEqual(launched_cmds[0][2], ack_file)
+                    self.assertEqual(launched_cmds[0][3], tmp)
 
-                # Verify relaunch passed session_dir, ack_file, cleanup_dir
-                self.assertEqual(len(launched_cmds), 1)
-                self.assertEqual(launched_cmds[0][0], target_exe)
-                self.assertEqual(launched_cmds[0][1], session_dir)
-                self.assertEqual(launched_cmds[0][2], ack_file)
-                self.assertEqual(launched_cmds[0][3], tmp)
-
-                win.close()
-                dummy_app.wait()
+                    win.close()
+            finally:
+                if dummy_app.stdin and not dummy_app.stdin.closed:
+                    dummy_app.stdin.close()
+                if dummy_app.poll() is None:
+                    dummy_app.terminate()
+                dummy_app.wait(timeout=5)
 
     def test_graphical_auto_update_download_error_preserves_old_exe_and_offers_restore(self):
         with tempfile.TemporaryDirectory() as tmp, _LocalTestServer(
@@ -135,7 +153,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                 "visual_pause_seconds": 0.0,
             }
 
-            win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+            win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
             win.show()
             self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
 
@@ -217,7 +235,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                     return p
 
                 with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch):
-                    win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                    win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                     win.show()
                     # First attempt fails on download (HTTP 503)
                     self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
@@ -236,7 +254,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             srv.server_close()
 
     def test_settings_menu_contains_check_for_updates_action(self):
-        ed = app_main.PDFEditor(skip_first_run=True)
+        ed = self._track_widget(app_main.PDFEditor(skip_first_run=True))
         captured_actions = []
         RealQMenu = app_main.QMenu
 
@@ -268,7 +286,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
         ed.close()
 
     def test_prepare_and_launch_rejects_unwritable_dir_safely(self):
-        ed = app_main.PDFEditor(skip_first_run=True)
+        ed = self._track_widget(app_main.PDFEditor(skip_first_run=True))
         rel = updater.ReleaseInfo(
             tag_name="V2.6.0",
             release_name="V2.6.0",
@@ -300,14 +318,16 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             return b'{"tag_name":"V2.6.0","assets":[]}'
 
         with _LocalTestServer({"/slow": (200, {}, slow_body)}) as srv:
-            dlg = updater.UpdateCheckDialog(
-                None,
-                current_version="V2.5.0",
-                build_number=61,
-                platform_system="Windows",
-                is_frozen=True,
-                api_url=f"{srv.base_url}/slow",
-                allow_insecure_local=True,
+            dlg = self._track_widget(
+                updater.UpdateCheckDialog(
+                    None,
+                    current_version="V2.5.0",
+                    build_number=61,
+                    platform_system="Windows",
+                    is_frozen=True,
+                    api_url=f"{srv.base_url}/slow",
+                    allow_insecure_local=True,
+                )
             )
             dlg.show()
             _get_qapp().processEvents()
@@ -352,7 +372,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                 return p
 
             with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch):
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=150)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=150))
                 win.show()
                 # Wait for auto-close to hide & accept dialog AFTER worker finishes and deletes itself
                 closed = _process_events_until(
@@ -369,7 +389,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             with open(pdf_path, "wb") as f:
                 f.write(_create_sample_pdf_bytes())
 
-            ed1 = app_main.PDFEditor(skip_first_run=True)
+            ed1 = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             ed1.open_pdf_file(pdf_path)
 
             # Scaled text without rotation (same transform origin (0,0) as apply_tool / edit_pdf)
@@ -440,7 +460,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
             sess_dir = os.path.join(tmp, "sess")
             updater.capture_editor_session(ed1, sess_dir)
 
-            ed2 = app_main.PDFEditor(skip_first_run=True)
+            ed2 = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             self.assertTrue(updater.restore_editor_session(ed2, sess_dir))
 
             txts = {i.toPlainText(): i for i in ed2.scene.items() if isinstance(i, app_main.MovableTextItem)}
@@ -480,7 +500,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                     {"type": "highlight", "x": 50.0, "y": 200.0, "w": 120.0, "h": 25.0, "color": [255, 235, 0], "comment": "Legacy note", "z": 12.0},
                 ]
             })
-            ed3 = app_main.PDFEditor(skip_first_run=True)
+            ed3 = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             ed3.open_pdf_file(pdf_path)
             ed3.restore_state(legacy_json)
             lt = [i for i in ed3.scene.items() if isinstance(i, app_main.MovableTextItem)][0]
@@ -645,7 +665,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
                 return p
 
             with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch):
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win.show()
                 self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
                 self.assertEqual(win.step_rows[3].state, "done")
@@ -654,7 +674,7 @@ class TestAutoUpdateWindowPipeline(unittest.TestCase):
 
     def test_prepare_and_launch_reenables_editor_on_timeout(self):
         """Editor is disabled during updater handoff and re-enabled cleanly if updater fails to signal ready."""
-        ed = app_main.PDFEditor(skip_first_run=True)
+        ed = self._track_widget(app_main.PDFEditor(skip_first_run=True))
         rel = updater.ReleaseInfo(
             tag_name="V2.6.0",
             release_name="V2.6.0",

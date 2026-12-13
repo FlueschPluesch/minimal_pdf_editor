@@ -88,13 +88,17 @@ MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB ceiling for release API JSON
 MAX_CHECKSUM_RESPONSE_BYTES = 64 * 1024  # 64 KB ceiling for companion .sha256 file
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MB hard ceiling for downloaded executable
 
+GITHUB_CDN_HOSTS = {
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+}
+
 ALLOWED_GITHUB_HOSTS = {
     "github.com",
     "www.github.com",
     "api.github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    "github-releases.githubusercontent.com",
+    *GITHUB_CDN_HOSTS,
 }
 
 

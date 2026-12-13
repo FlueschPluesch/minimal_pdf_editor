@@ -91,7 +91,7 @@ def _find_color_bbox(pix, pred, step=2):
 class EditorTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._app = QApplication.instance() or QApplication([])
+        cls._app = _env_isolation.get_shared_qapp()
         cls._orig_default_fmt = QSettings.defaultFormat()
         cls._settings_dir = tempfile.TemporaryDirectory(prefix="mpe_test_settings_")
         QSettings.setDefaultFormat(QSettings.Format.IniFormat)
@@ -110,9 +110,8 @@ class EditorTestBase(unittest.TestCase):
 
     def tearDown(self):
         try:
-            self.editor.close()
-            self.editor.deleteLater()
-            QApplication.processEvents()
+            self.editor.settings.clear()
+            _env_isolation.destroy_qt_widget(self.editor)
         finally:
             self.tmpdir.cleanup()
 
@@ -275,6 +274,29 @@ class TestPdfExportRotationAndTransforms(EditorTestBase):
         line_item.setPos(100, -20)
         self.editor.scene.addItem(line_item)
 
+        # TST-06: Highlight with comment box overlapping a bright red rectangle behind it (comment box must draw on top)
+        hl = editor_main.HighlightItem(QRectF(0, 0, 120, 30), QColor(255, 235, 0))
+        hl.setPos(100, 300)
+        self.editor.scene.addItem(hl)
+        hl.set_comment("TOP_COMMENT_ZORDER")
+        self.editor.bring_to_front(hl)
+        self.assertIsNotNone(hl.comment_box)
+        cb_scene = hl.comment_box.sceneBoundingRect()
+
+        # Place a bright red filled rect behind the comment box (z_general ~100 << z_comment ~1000)
+        red_pm = QPixmap(60, 60)
+        red_pm.fill(Qt.GlobalColor.transparent)
+        red_rect = editor_main.MovablePixmapItem(red_pm, item_type="rect")
+        red_rect.color = QColor(255, 0, 0)
+        red_rect.filled = True
+        red_rect.border_width = 2
+        red_rect.redraw()
+        red_rect.setScaleXY(max(1.0, cb_scene.width() / 50.0 + 1.0), max(1.0, cb_scene.height() / 50.0 + 1.0))
+        red_rect.setPos(cb_scene.left() - 20, cb_scene.top() - 20)
+        self.editor.scene.addItem(red_rect)
+        self.editor.bring_to_front(red_rect)
+        self.assertLess(red_rect.zValue(), hl.comment_box.zValue())
+
         out_path = os.path.join(self.tmpdir.name, "top_edge_out.pdf")
         self.assertTrue(self.editor.save_pdf_to_path(out_path))
 
@@ -282,6 +304,16 @@ class TestPdfExportRotationAndTransforms(EditorTestBase):
             pix = out_doc[0].get_pixmap(matrix=fitz.Matrix(1, 1), alpha=False)
             green_bbox = _find_color_bbox(pix, lambda r, g, b: g > 150 and r < 50 and b < 50, step=1)
             self.assertIsNotNone(green_bbox, "Top-edge line with negative scenePos.y was silently dropped!")
+            # Verify comment text exported AND dark comment box (alpha 0.85 over red => r < 90) sits ON TOP of red rect
+            self.assertIn("TOP_COMMENT_ZORDER", out_doc[0].get_text().replace("\n", ""))
+            cb_cx = min(pix.width - 1, max(0, int((cb_scene.center().x()) / editor_main.PDF_ZOOM)))
+            cb_cy = min(pix.height - 1, max(0, int((cb_scene.center().y()) / editor_main.PDF_ZOOM)))
+            sample_r, sample_g, sample_b = pix.pixel(cb_cx, cb_cy)
+            # Either white comment glyph or dark semi-opaque black box over red (never bright pure red r>200,g<40,b<40)
+            self.assertFalse(
+                sample_r > 200 and sample_g < 40 and sample_b < 40,
+                f"Red rect drew on top of comment box at ({cb_cx},{cb_cy}): RGB=({sample_r},{sample_g},{sample_b})",
+            )
 
     def test_save_handles_duplicate_embfiles_deleted_img_path_and_atomic_failure(self):
         """IO-06: Duplicate embfile names, missing item.img_path, and atomic failure preservation."""
@@ -583,10 +615,13 @@ class TestPrintSessionCliFilenamesAndOs(EditorTestBase):
         self.assertTrue(os.path.isdir(victim_dir))
 
     def test_logging_utf8_roundtrip_and_empty_localappdata(self):
-        """IO-15 & IO-16: UTF-8 logging with umlauts/Cyrillic reads cleanly; empty LOCALAPPDATA handled safely."""
-        with mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}):
+        """IO-15, IO-16 & TST-03: UTF-8 logging with umlauts/Cyrillic reads cleanly; empty LOCALAPPDATA stays isolated."""
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}), \
+             mock.patch("editor.runtime.os.path.expanduser", return_value=self.tmpdir.name):
             safe_path = editor_main.get_safe_log_path("test_log.txt")
             self.assertTrue(os.path.isabs(safe_path))
+            self.assertTrue(safe_path.startswith(self.tmpdir.name))
 
         tmp_log = os.path.join(self.tmpdir.name, "utf8_log.txt")
         old_log_path = editor_main.LOG_PATH
@@ -654,11 +689,14 @@ class TestPrintSessionCliFilenamesAndOs(EditorTestBase):
         fake_winreg.CreateKey.side_effect = _fake_create_key
         fake_winreg.SetValueEx.side_effect = _fake_set_value_ex
 
+        fake_shell32 = mock.MagicMock()
         with mock.patch("main.platform.system", return_value="Windows"), \
              mock.patch("main.winreg", fake_winreg), \
+             mock.patch("ctypes.WinDLL", return_value=fake_shell32, create=True), \
              mock.patch.object(sys, "frozen", False, create=True), \
              mock.patch.object(QMessageBox, "information"):
             self.assertTrue(self.editor.set_as_default_pdf_editor())
+        fake_shell32.SHChangeNotify.assert_called_once()
 
         self.assertFalse(any("Applications\\python.exe" in k for k in created_keys))
         progid_entries = [e for e in set_values_ex if e[1] == "MinimalPDFEditor.AssocFile.PDF"]
@@ -669,9 +707,13 @@ class TestPrintSessionCliFilenamesAndOs(EditorTestBase):
 
         # check_first_run must NOT persist asked_for_default=True when registration fails
         self.editor.settings.setValue("asked_for_default", False)
-        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
-             mock.patch.object(self.editor, "set_as_default_pdf_editor", return_value=False):
+        self.editor.show()
+        QApplication.processEvents()
+        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes) as mock_q, \
+             mock.patch.object(self.editor, "set_as_default_pdf_editor", return_value=False) as mock_reg:
             self.editor.check_first_run()
+        mock_q.assert_called_once()
+        mock_reg.assert_called_once()
         self.assertFalse(self.editor.settings.value("asked_for_default", False, type=bool))
 
 

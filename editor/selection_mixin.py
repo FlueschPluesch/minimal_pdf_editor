@@ -83,7 +83,7 @@ class SelectionMixin:
         if isinstance(item, HighlightItem):
             current_text = item.comment_text if hasattr(item, "comment_text") else ""
             text, ok = QInputDialog.getMultiLineText(self, "Highlight Comment", "Enter your comment:", current_text)
-            if ok:
+            if ok and text != current_text:
                 self.save_to_history()
                 item.set_comment(text)
                 if text:
@@ -162,10 +162,11 @@ class SelectionMixin:
                 img_path=getattr(src_item, "img_path", None),
                 item_type=src_item.type_str,
             )
-            src_color = getattr(src_item, "color", Qt.GlobalColor.black)
-            new_item.color = QColor(src_color)
-            new_item.filled = getattr(src_item, "filled", False)
-            new_item.border_width = getattr(src_item, "border_width", 3)
+            if src_item.type_str in ["check", "cross", "rect", "circle", "triangle", "line", "brush"]:
+                src_color = getattr(src_item, "color", Qt.GlobalColor.black)
+                new_item.color = QColor(src_color)
+                new_item.filled = getattr(src_item, "filled", False)
+                new_item.border_width = getattr(src_item, "border_width", 3)
             sx = getattr(src_item, "scale_x", 1.0)
             sy = getattr(src_item, "scale_y", 1.0)
             if hasattr(src_item, "drawing_points"):
@@ -183,16 +184,8 @@ class SelectionMixin:
 
         if new_item:
             rect = new_item.boundingRect()
-            if isinstance(new_item, MovablePixmapItem):
-                new_item.setTransformOriginPoint(rect.center())
-                new_item.setPos(target_scene_pos.x() - rect.center().x(), target_scene_pos.y() - rect.center().y())
-            else:
-                scale = new_item.scale() if new_item.scale() > 0 else 1.0
-                new_item.setTransformOriginPoint(rect.center())
-                new_item.setPos(
-                    target_scene_pos.x() - (rect.width() * scale) / 2.0,
-                    target_scene_pos.y() - (rect.height() * scale) / 2.0,
-                )
+            new_item.setTransformOriginPoint(rect.center())
+            new_item.setPos(target_scene_pos.x() - rect.center().x(), target_scene_pos.y() - rect.center().y())
             self.scene.addItem(new_item)
             if isinstance(new_item, HighlightItem) and pending_comment:
                 new_item.set_comment(pending_comment)
@@ -274,6 +267,7 @@ class SelectionMixin:
             if len(items) == 1 and isinstance(items[0], MovablePixmapItem):
                 item = items[0]
                 if hasattr(item, "border_width"):
+                    self.shape_border_width = item.border_width
                     self.spin_border.blockSignals(True)
                     self.spin_border.setValue(item.border_width)
                     self.spin_border.blockSignals(False)
@@ -352,7 +346,7 @@ class SelectionMixin:
         self.shape_border_width = val
         if self.current_tool in ["check", "cross", "rect", "circle", "triangle", "line", "brush"] and self.ghost_item:
             current = self.current_tool
-            self.set_tool(current)
+            self.set_tool(current, focus_view=False)
 
         targets = [
             item
@@ -410,6 +404,9 @@ class SelectionMixin:
                 item.setPos(item.pos() + (old_tl - item.mapToScene(QPointF(0, 0))))
             self.show_floating_menu()
             self.refresh_search_if_active()
+
+        if hasattr(self, "view") and self.view is not None:
+            self.view.setFocus()
 
     def update_spacing(self, val):
         if self.current_tool == "text" and self.ghost_item:

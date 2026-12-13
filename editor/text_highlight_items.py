@@ -1,4 +1,4 @@
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTransform
 from PyQt6.QtWidgets import (
     QGraphicsLineItem,
@@ -60,6 +60,14 @@ class MovableTextItem(QGraphicsTextItem):
                 base_px = max(3.0, min(12.0, 6.0 / zoom))
         return base_px / scale
 
+    def _get_clamped_handle_dims(self, rect=None):
+        if rect is None:
+            rect = self.boundingRect()
+        h_size = self.get_handle_size()
+        hw = min(h_size, max(0.0, rect.width() * 0.45))
+        hh = min(h_size, max(0.0, rect.height() * 0.45))
+        return hw, hh
+
     def shape(self):
         path = QPainterPath()
         path.addRect(self.boundingRect())
@@ -75,8 +83,8 @@ class MovableTextItem(QGraphicsTextItem):
             return
 
         rect = self.boundingRect()
-        h_size = self.get_handle_size()
-        if event.pos().x() >= rect.right() - h_size and event.pos().y() >= rect.bottom() - h_size:
+        hw, hh = self._get_clamped_handle_dims(rect)
+        if hw > 0 and hh > 0 and event.pos().x() >= rect.right() - hw and event.pos().y() >= rect.bottom() - hh:
             self.setCursor(Qt.CursorShape.SizeFDiagCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -90,14 +98,16 @@ class MovableTextItem(QGraphicsTextItem):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
-            if hasattr(editor, "floating_menu"):
-                editor.floating_menu.hide()
 
         if event.button() == Qt.MouseButton.RightButton:
             if editor and hasattr(editor, "save_to_history"):
                 editor.save_to_history()
             if self.scene():
                 self.scene().removeItem(self)
+            if editor and hasattr(editor, "show_floating_menu"):
+                editor.show_floating_menu()
+            elif editor and hasattr(editor, "floating_menu"):
+                editor.floating_menu.hide()
             if editor and hasattr(editor, "refresh_search_if_active"):
                 editor.refresh_search_if_active()
             event.accept()
@@ -106,6 +116,9 @@ class MovableTextItem(QGraphicsTextItem):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
+
+        if editor and hasattr(editor, "floating_menu"):
+            editor.floating_menu.hide()
 
         was_selected = self.isSelected()
         if editor and hasattr(editor, "_capture_history_snapshot"):
@@ -121,8 +134,8 @@ class MovableTextItem(QGraphicsTextItem):
         super().mousePressEvent(event)
 
         rect = self.boundingRect()
-        h_size = self.get_handle_size()
-        if was_selected and event.pos().x() >= rect.right() - h_size and event.pos().y() >= rect.bottom() - h_size:
+        hw, hh = self._get_clamped_handle_dims(rect)
+        if was_selected and hw > 0 and hh > 0 and event.pos().x() >= rect.right() - hw and event.pos().y() >= rect.bottom() - hh:
             self.setSelected(True)
             self.resizing = True
             self.orig_scale = self.scale()
@@ -135,24 +148,29 @@ class MovableTextItem(QGraphicsTextItem):
     def mouseMoveEvent(self, event):
         if self.resizing:
             rect = self.boundingRect()
-            if rect.width() <= 0:
+            if rect.width() <= 0 or rect.height() <= 0:
                 event.accept()
                 return
             diff = event.scenePos() - self.orig_scene_pos
             local_diff = QTransform().rotate(-self.rotation()).map(diff)
             orig_scene_width = rect.width() * self.orig_scale
-            new_scene_width = orig_scene_width + local_diff.x()
-            if new_scene_width > 10:
-                new_scale = new_scene_width / rect.width()
-                self.setScale(new_scale)
-                if hasattr(self, "orig_top_left_scene"):
-                    delta_tl = self.orig_top_left_scene - self.mapToScene(QPointF(0, 0))
-                    self.setPos(self.pos() + delta_tl)
+            orig_scene_height = rect.height() * self.orig_scale
+            if orig_scene_width <= 0 or orig_scene_height <= 0:
+                event.accept()
+                return
+            min_scale_factor = min(1.0, max(10.0 / orig_scene_width, 10.0 / orig_scene_height))
+            raw_scale_factor = (orig_scene_width + local_diff.x()) / orig_scene_width
+            scale_factor = max(min_scale_factor, raw_scale_factor)
+            new_scale = self.orig_scale * scale_factor
+            self.setScale(new_scale)
+            if hasattr(self, "orig_top_left_scene"):
+                delta_tl = self.orig_top_left_scene - self.mapToScene(QPointF(0, 0))
+                self.setPos(self.pos() + delta_tl)
             event.accept()
         else:
             super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event):
+    def _finish_interaction(self):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
@@ -161,9 +179,6 @@ class MovableTextItem(QGraphicsTextItem):
             self.resizing = False
             if editor and hasattr(editor, "last_scales"):
                 editor.last_scales[self.type_str] = self.scale()
-            event.accept()
-        else:
-            super().mouseReleaseEvent(event)
 
         changed = (
             self._orig_pos_snap is not None and self.pos() != self._orig_pos_snap
@@ -182,16 +197,44 @@ class MovableTextItem(QGraphicsTextItem):
         if editor and hasattr(editor, "show_floating_menu") and self.isSelected():
             editor.show_floating_menu()
 
+    def mouseReleaseEvent(self, event):
+        btn = event.button() if hasattr(event, "button") else Qt.MouseButton.LeftButton
+        if btn != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+
+        if self.resizing:
+            self._finish_interaction()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+            self._finish_interaction()
+
+    def sceneEvent(self, event):
+        if event.type() == QEvent.Type.UngrabMouse:
+            if self.resizing or self._pre_interaction_state is not None:
+                self._finish_interaction()
+        return super().sceneEvent(event)
+
     def mouseDoubleClickEvent(self, event):
-        rect = self.boundingRect()
-        h_size = self.get_handle_size()
-        # If clicking on the resize handle, ignore custom editing logic
-        if self.isSelected() and event.pos().x() >= rect.right() - h_size and event.pos().y() >= rect.bottom() - h_size:
+        btn = event.button() if hasattr(event, "button") else Qt.MouseButton.LeftButton
+        if btn != Qt.MouseButton.LeftButton:
             super().mouseDoubleClickEvent(event)
             return
 
         parent_widget = self.scene().views()[0] if self.scene() and self.scene().views() else None
         editor = getattr(parent_widget, "parent_editor", None) if parent_widget else None
+        if editor is not None and getattr(editor, "current_tool", None) is not None:
+            event.ignore()
+            return
+
+        rect = self.boundingRect()
+        hw, hh = self._get_clamped_handle_dims(rect)
+        # If clicking on the resize handle, ignore custom editing logic
+        if self.isSelected() and hw > 0 and hh > 0 and event.pos().x() >= rect.right() - hw and event.pos().y() >= rect.bottom() - hh:
+            super().mouseDoubleClickEvent(event)
+            return
+
         text, ok = QInputDialog.getMultiLineText(parent_widget, "Edit Text", "Edit text:", self.toPlainText())
         if ok and text != self.toPlainText():
             if editor and hasattr(editor, "save_to_history"):
@@ -199,7 +242,9 @@ class MovableTextItem(QGraphicsTextItem):
             if not text:
                 if self.scene():
                     self.scene().removeItem(self)
-                if editor and hasattr(editor, "floating_menu"):
+                if editor and hasattr(editor, "show_floating_menu"):
+                    editor.show_floating_menu()
+                elif editor and hasattr(editor, "floating_menu"):
                     editor.floating_menu.hide()
                 if editor and hasattr(editor, "refresh_search_if_active"):
                     editor.refresh_search_if_active()
@@ -230,10 +275,11 @@ class MovableTextItem(QGraphicsTextItem):
             rect = self.boundingRect()
             painter.drawRect(rect.adjusted(pen_width / 2, pen_width / 2, -pen_width / 2, -pen_width / 2))
 
-            h_size = self.get_handle_size()
-            painter.setBrush(QColor(0, 120, 215))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRect(QRectF(rect.right() - h_size, rect.bottom() - h_size, h_size, h_size))
+            hw, hh = self._get_clamped_handle_dims(rect)
+            if hw > 0 and hh > 0:
+                painter.setBrush(QColor(0, 120, 215))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRect(QRectF(rect.right() - hw, rect.bottom() - hh, hw, hh))
 
 
 class CommentBoxItem(QGraphicsTextItem):
@@ -417,8 +463,17 @@ class HighlightItem(QGraphicsRectItem):
 
         self.comment_box.setPos(target_x, target_y)
 
-        # Strictly horizontal line from highlight bottom-right to comment box left edge
-        self.comment_line.setLine(scene_bottom_right.x(), scene_bottom_right.y(), target_x, scene_bottom_right.y())
+        # Strictly horizontal line to nearest comment box edge without crossing through the box
+        box_left = target_x
+        box_right = target_x + box_width
+        sx = scene_bottom_right.x()
+        if sx < box_left:
+            end_x = box_left
+        elif sx > box_right:
+            end_x = box_right
+        else:
+            end_x = sx
+        self.comment_line.setLine(sx, scene_bottom_right.y(), end_x, scene_bottom_right.y())
 
     def itemChange(self, change, value):
         if change == QGraphicsRectItem.GraphicsItemChange.ItemPositionHasChanged:
@@ -432,6 +487,14 @@ class HighlightItem(QGraphicsRectItem):
                 return max(3.0, min(12.0, 6.0 / zoom))
         return 4.0
 
+    def _get_clamped_handle_dims(self, rect=None):
+        if rect is None:
+            rect = self.rect()
+        h = self.get_handle_size()
+        hw = min(h, max(0.0, rect.width() * 0.45))
+        hh = min(h, max(0.0, rect.height() * 0.45))
+        return hw, hh
+
     def hoverMoveEvent(self, event):
         editor = None
         if self.scene() and self.scene().views():
@@ -442,9 +505,9 @@ class HighlightItem(QGraphicsRectItem):
             return
 
         r = self.rect()
-        h = self.get_handle_size()
+        hw, hh = self._get_clamped_handle_dims(r)
         pos = event.pos()
-        if pos.x() >= r.right() - h and pos.y() >= r.bottom() - h:
+        if hw > 0 and hh > 0 and pos.x() >= r.right() - hw and pos.y() >= r.bottom() - hh:
             self.setCursor(Qt.CursorShape.SizeFDiagCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -458,8 +521,6 @@ class HighlightItem(QGraphicsRectItem):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
-            if hasattr(editor, "floating_menu"):
-                editor.floating_menu.hide()
 
         if event.button() == Qt.MouseButton.RightButton:
             if editor and hasattr(editor, "save_to_history"):
@@ -471,12 +532,19 @@ class HighlightItem(QGraphicsRectItem):
                 if self.comment_line and self.comment_line.scene() == sc:
                     sc.removeItem(self.comment_line)
                 sc.removeItem(self)
+            if editor and hasattr(editor, "show_floating_menu"):
+                editor.show_floating_menu()
+            elif editor and hasattr(editor, "floating_menu"):
+                editor.floating_menu.hide()
             event.accept()
             return
 
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
+
+        if editor and hasattr(editor, "floating_menu"):
+            editor.floating_menu.hide()
 
         was_selected = self.isSelected()
         if editor and hasattr(editor, "_capture_history_snapshot"):
@@ -491,8 +559,8 @@ class HighlightItem(QGraphicsRectItem):
 
         super().mousePressEvent(event)
         r = self.rect()
-        h = self.get_handle_size()
-        if was_selected and event.pos().x() >= r.right() - h and event.pos().y() >= r.bottom() - h:
+        hw, hh = self._get_clamped_handle_dims(r)
+        if was_selected and hw > 0 and hh > 0 and event.pos().x() >= r.right() - hw and event.pos().y() >= r.bottom() - hh:
             self.resizing = True
             self.orig_rect = QRectF(r)
             self.orig_scene_pos = event.scenePos()
@@ -511,16 +579,13 @@ class HighlightItem(QGraphicsRectItem):
         else:
             super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event):
+    def _finish_interaction(self):
         editor = None
         if self.scene() and self.scene().views():
             editor = self.scene().views()[0].parent_editor
 
         if self.resizing:
             self.resizing = False
-            event.accept()
-        else:
-            super().mouseReleaseEvent(event)
 
         changed = (
             self._orig_pos_snap is not None and self.pos() != self._orig_pos_snap
@@ -533,8 +598,31 @@ class HighlightItem(QGraphicsRectItem):
         self._orig_pos_snap = None
         self._orig_rect_snap = None
 
+        if changed and editor and hasattr(editor, "refresh_search_if_active") and self.scene():
+            if any(isinstance(it, MovableTextItem) for it in self.scene().selectedItems()):
+                editor.refresh_search_if_active()
+
         if editor and hasattr(editor, "show_floating_menu") and self.isSelected():
             editor.show_floating_menu()
+
+    def mouseReleaseEvent(self, event):
+        btn = event.button() if hasattr(event, "button") else Qt.MouseButton.LeftButton
+        if btn != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+
+        if self.resizing:
+            self._finish_interaction()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+            self._finish_interaction()
+
+    def sceneEvent(self, event):
+        if event.type() == QEvent.Type.UngrabMouse:
+            if self.resizing or self._pre_interaction_state is not None:
+                self._finish_interaction()
+        return super().sceneEvent(event)
 
     def paint(self, painter, option, widget=None):
         state = option.state
@@ -548,7 +636,8 @@ class HighlightItem(QGraphicsRectItem):
             painter.setPen(QPen(QColor(0, 120, 215), pen_width, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(r.adjusted(pen_width / 2, pen_width / 2, -pen_width / 2, -pen_width / 2))
-            h = self.get_handle_size()
-            painter.setBrush(QColor(0, 120, 215))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRect(QRectF(r.right() - h, r.bottom() - h, h, h))
+            hw, hh = self._get_clamped_handle_dims(r)
+            if hw > 0 and hh > 0:
+                painter.setBrush(QColor(0, 120, 215))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRect(QRectF(r.right() - hw, r.bottom() - hh, hw, hh))

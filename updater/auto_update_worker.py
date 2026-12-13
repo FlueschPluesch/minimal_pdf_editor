@@ -11,7 +11,13 @@ from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from updater.constants import UpdateCancelledError, UpdateStepError, resolve_facade_attr
 from updater.download_replace import _safe_remove, download_file_with_progress, replace_executable_safely
 from updater.github_client import format_bytes
-from updater.process_utils import launch_updated_app, wait_for_pids_to_exit
+from updater.process_utils import (
+    _close_windows_job,
+    _create_windows_job_for_process,
+    _terminate_process_tree,
+    launch_updated_app,
+    wait_for_pids_to_exit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,13 +115,40 @@ class AutoUpdateWorker(QThread):
         self._cancelled = False
         self.in_critical_replace = False
         self.in_non_cancellable_phase = False
+        self._cancel_closers = []
+
+    def _register_cancel_closer(self, closer) -> None:
+        with self._state_lock:
+            if self._cancelled:
+                should_call = True
+            else:
+                self._cancel_closers.append(closer)
+                should_call = False
+        if should_call:
+            try:
+                closer()
+            except Exception:
+                pass
+
+    def _unregister_cancel_closer(self, closer) -> None:
+        with self._state_lock:
+            try:
+                self._cancel_closers.remove(closer)
+            except ValueError:
+                pass
 
     def request_cancel(self) -> bool:
         with self._state_lock:
             if self.in_non_cancellable_phase or self.in_critical_replace:
                 return False
             self._cancelled = True
-            return True
+            closers = list(self._cancel_closers)
+        for closer in closers:
+            try:
+                closer()
+            except Exception:
+                pass
+        return True
 
     def is_cancelled(self) -> bool:
         with self._state_lock:
@@ -155,6 +188,12 @@ class AutoUpdateWorker(QThread):
         download_fn = resolve_facade_attr("download_file_with_progress", download_file_with_progress)
         replace_fn = resolve_facade_attr("replace_executable_safely", replace_executable_safely)
         launch_fn = resolve_facade_attr("launch_updated_app", launch_updated_app)
+        safe_remove_fn = resolve_facade_attr("_safe_remove", _safe_remove)
+        create_job_fn = resolve_facade_attr(
+            "_create_windows_job_for_process", _create_windows_job_for_process
+        )
+        close_job_fn = resolve_facade_attr("_close_windows_job", _close_windows_job)
+        term_tree_fn = resolve_facade_attr("_terminate_process_tree", _terminate_process_tree)
 
         try:
             # --- Step 1: Closing Minimal PDF Editor ---
@@ -180,7 +219,7 @@ class AutoUpdateWorker(QThread):
             current_step = 1
             if self.is_cancelled():
                 raise UpdateCancelledError("Update cancelled before download.")
-            _safe_remove(staging_exe)
+            safe_remove_fn(staging_exe)
             self.step_started.emit(1, f"Downloading {asset_name}...")
             dl_info = download_fn(
                 download_url,
@@ -229,7 +268,7 @@ class AutoUpdateWorker(QThread):
                 3, "Starting updated Minimal PDF Editor and restoring your previous session..."
             )
             if ack_file:
-                _safe_remove(ack_file)
+                safe_remove_fn(ack_file)
 
             proc = launch_fn(
                 target_exe,
@@ -237,33 +276,76 @@ class AutoUpdateWorker(QThread):
                 ack_file=ack_file,
                 cleanup_dir=updater_dir,
             )
+            job_handle = create_job_fn(proc)
 
-            ack_status = None
-            wait_limit = restart_ack_timeout if ack_file else 0.5
-            deadline = time.monotonic() + wait_limit
-            while time.monotonic() < deadline:
-                if ack_file and os.path.exists(ack_file):
-                    try:
-                        with open(ack_file, "r", encoding="utf-8") as af:
-                            content = af.read().strip().lower()
-                        if content:
-                            ack_status = content
+            _valid_ack_statuses = ("launched", "restored", "failed")
+
+            def _read_ack_content() -> Optional[str]:
+                if not ack_file or not os.path.exists(ack_file):
+                    return None
+                try:
+                    with open(ack_file, "r", encoding="utf-8") as af:
+                        content = af.read(256).strip().lower()
+                    return content if content in _valid_ack_statuses else None
+                except (OSError, UnicodeDecodeError):
+                    # Transient sharing/AV lock or unreadable/corrupt content; caller retries until deadline
+                    return None
+
+            try:
+                ack_status = None
+                wait_limit = restart_ack_timeout if ack_file else 0.5
+                deadline = time.monotonic() + wait_limit
+                while time.monotonic() < deadline:
+                    content = _read_ack_content()
+                    if content:
+                        ack_status = content
+                        if content != "launched" or not session_dir:
                             break
-                    except OSError:
-                        # Transient sharing/AV lock on Windows; retry until deadline
-                        pass
+                    rc = proc.poll()
+                    if rc is not None:
+                        if rc != 0:
+                            raise UpdateStepError(
+                                3, f"Updated application exited unexpectedly with code {rc}."
+                            )
+                        break
+                    time.sleep(0.1)
+
+                # Re-read ack_file once after loop to catch final-slice 'restored'/'failed' updates (R3-XMOD-01)
+                if ack_file and ack_status in (None, "launched"):
+                    final_content = _read_ack_content()
+                    if final_content:
+                        ack_status = final_content
+
+                # Always check process exit status after loop even if ack_status == 'launched' (R3-XMOD-01)
                 rc = proc.poll()
-                if rc is not None:
-                    if rc != 0:
+                if rc is not None and rc != 0:
+                    raise UpdateStepError(
+                        3, f"Updated application exited unexpectedly with code {rc}."
+                    )
+
+                if ack_file and ack_status is None:
+                    if rc == 0:
+                        # Clean exit without ever writing ack_file: fail & preserve .old.bak (R3-XMOD-01)
                         raise UpdateStepError(
-                            3, f"Updated application exited unexpectedly with code {rc}."
+                            3,
+                            "Updated application exited before confirming startup. "
+                            "Your previous version backup has been preserved — click 'Restore Previous App' to roll back.",
                         )
-                    break
-                time.sleep(0.1)
+                    # Process hung without confirming startup: terminate hung process tree so target_exe
+                    # releases its Windows image lock for 'Restore Previous App' / 'Retry' rollback (R3-UPD-01)
+                    term_tree_fn(proc, job_handle=job_handle)
+                    raise UpdateStepError(
+                        3,
+                        "Updated application did not confirm startup in time. "
+                        "Your previous version backup has been preserved — click 'Restore Previous App' to roll back.",
+                    )
+            finally:
+                # Detach job handle (created without KILL_ON_JOB_CLOSE, so healthy launches keep running)
+                close_job_fn(job_handle)
 
             # Step 4 succeeded; safe to clean up the previous executable backup now
             if backup_exe_path:
-                _safe_remove(backup_exe_path)
+                safe_remove_fn(backup_exe_path)
 
             if ack_status == "restored":
                 self.step_completed.emit(
@@ -284,20 +366,20 @@ class AutoUpdateWorker(QThread):
             with self._state_lock:
                 self.in_non_cancellable_phase = False
                 self.in_critical_replace = False
-            _safe_remove(staging_exe)
+            safe_remove_fn(staging_exe)
             logger.info(f"Automatic update cancelled: {e}")
             self.step_cancelled.emit(current_step, str(e))
         except UpdateStepError as e:
             with self._state_lock:
                 self.in_non_cancellable_phase = False
                 self.in_critical_replace = False
-            _safe_remove(staging_exe)
+            safe_remove_fn(staging_exe)
             logger.error(f"Update step {e.step_index} failed: {e}")
             self.step_failed.emit(e.step_index, str(e))
         except Exception as e:
             with self._state_lock:
                 self.in_non_cancellable_phase = False
                 self.in_critical_replace = False
-            _safe_remove(staging_exe)
+            safe_remove_fn(staging_exe)
             logger.error("Unexpected error in AutoUpdateWorker", exc_info=True)
             self.step_failed.emit(current_step, f"Unexpected error: {e}")

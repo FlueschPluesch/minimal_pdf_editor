@@ -12,6 +12,7 @@ if _TESTS_DIR not in sys.path:
 from updater_test_helpers import (
     _LocalTestServer,
     _create_sample_pdf_bytes,
+    _env_isolation,
     _get_qapp,
     _process_events_until,
     app_main,
@@ -23,9 +24,18 @@ from PyQt6.QtCore import QRectF
 from PyQt6.QtGui import QColor, QImage, QPixmap
 
 
-class TestUpdateCheckDialogUI(unittest.TestCase):
+class _WidgetCleanupMixin:
     def setUp(self):
         _get_qapp()
+        _env_isolation.reset_isolated_qsettings()
+        self.addCleanup(_env_isolation.reset_isolated_qsettings)
+
+    def _track_widget(self, widget):
+        self.addCleanup(_env_isolation.destroy_qt_widget, widget)
+        return widget
+
+
+class TestUpdateCheckDialogUI(_WidgetCleanupMixin, unittest.TestCase):
 
     def test_dialog_update_available_windows_frozen(self):
         payload = json.dumps(
@@ -46,14 +56,16 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
         ).encode("utf-8")
 
         with _LocalTestServer({"/latest": (200, {}, payload)}) as srv:
-            dlg = updater.UpdateCheckDialog(
-                None,
-                current_version="V2.5.0",
-                build_number=61,
-                platform_system="Windows",
-                is_frozen=True,
-                api_url=f"{srv.base_url}/latest",
-                allow_insecure_local=True,
+            dlg = self._track_widget(
+                updater.UpdateCheckDialog(
+                    None,
+                    current_version="V2.5.0",
+                    build_number=61,
+                    platform_system="Windows",
+                    is_frozen=True,
+                    api_url=f"{srv.base_url}/latest",
+                    allow_insecure_local=True,
+                )
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertIn("V2.5.0", dlg.lbl_current_val.text())
@@ -90,14 +102,16 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
         ).encode("utf-8")
 
         with _LocalTestServer({"/latest": (200, {}, payload)}) as srv:
-            dlg = updater.UpdateCheckDialog(
-                None,
-                current_version="V2.5.0",
-                build_number=61,
-                platform_system="Windows",
-                is_frozen=False,
-                api_url=f"{srv.base_url}/latest",
-                allow_insecure_local=True,
+            dlg = self._track_widget(
+                updater.UpdateCheckDialog(
+                    None,
+                    current_version="V2.5.0",
+                    build_number=61,
+                    platform_system="Windows",
+                    is_frozen=False,
+                    api_url=f"{srv.base_url}/latest",
+                    allow_insecure_local=True,
+                )
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertFalse(dlg.btn_update.isHidden())
@@ -120,14 +134,16 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
         ).encode("utf-8")
 
         with _LocalTestServer({"/latest": (200, {}, payload)}) as srv:
-            dlg = updater.UpdateCheckDialog(
-                None,
-                current_version="V2.5.0",
-                build_number=61,
-                platform_system="Linux",
-                is_frozen=True,
-                api_url=f"{srv.base_url}/latest",
-                allow_insecure_local=True,
+            dlg = self._track_widget(
+                updater.UpdateCheckDialog(
+                    None,
+                    current_version="V2.5.0",
+                    build_number=61,
+                    platform_system="Linux",
+                    is_frozen=True,
+                    api_url=f"{srv.base_url}/latest",
+                    allow_insecure_local=True,
+                )
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertTrue(dlg.btn_update.isHidden())
@@ -143,14 +159,16 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
         ).encode("utf-8")
 
         with _LocalTestServer({"/latest": (200, {}, payload), "/fail": (500, {}, b"err")}) as srv:
-            dlg = updater.UpdateCheckDialog(
-                None,
-                current_version="V2.5.0",
-                build_number=61,
-                platform_system="Windows",
-                is_frozen=True,
-                api_url=f"{srv.base_url}/latest",
-                allow_insecure_local=True,
+            dlg = self._track_widget(
+                updater.UpdateCheckDialog(
+                    None,
+                    current_version="V2.5.0",
+                    build_number=61,
+                    platform_system="Windows",
+                    is_frozen=True,
+                    api_url=f"{srv.base_url}/latest",
+                    allow_insecure_local=True,
+                )
             )
             self.assertTrue(_process_events_until(lambda: dlg.release_info is not None))
             self.assertTrue(dlg.btn_update.isHidden())
@@ -158,14 +176,16 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
             self.assertFalse(dlg.update_requested)
             dlg.close()
 
-            dlg_err = updater.UpdateCheckDialog(
-                None,
-                current_version="V2.5.0",
-                build_number=61,
-                platform_system="Windows",
-                is_frozen=True,
-                api_url=f"{srv.base_url}/fail",
-                allow_insecure_local=True,
+            dlg_err = self._track_widget(
+                updater.UpdateCheckDialog(
+                    None,
+                    current_version="V2.5.0",
+                    build_number=61,
+                    platform_system="Windows",
+                    is_frozen=True,
+                    api_url=f"{srv.base_url}/fail",
+                    allow_insecure_local=True,
+                )
             )
             self.assertTrue(_process_events_until(lambda: dlg_err.lbl_latest_val.text() == "Unavailable"))
             self.assertTrue(dlg_err.btn_update.isHidden())
@@ -175,17 +195,14 @@ class TestUpdateCheckDialogUI(unittest.TestCase):
             dlg_err.close()
 
 
-class TestSessionCaptureAndRestore(unittest.TestCase):
-    def setUp(self):
-        _get_qapp()
-
+class TestSessionCaptureAndRestore(_WidgetCleanupMixin, unittest.TestCase):
     def test_full_pdf_editing_state_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             pdf_path = os.path.join(tmp, "contract_draft.pdf")
             with open(pdf_path, "wb") as f:
                 f.write(_create_sample_pdf_bytes())
 
-            ed1 = app_main.PDFEditor(skip_first_run=True)
+            ed1 = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             ed1.open_pdf_file(pdf_path)
             ed1.session_save_dir = tmp
 
@@ -283,7 +300,7 @@ class TestSessionCaptureAndRestore(unittest.TestCase):
             self.assertEqual(len(pdf_blobs), 2)
 
             # Restore into a completely fresh PDFEditor instance
-            ed2 = app_main.PDFEditor(skip_first_run=True)
+            ed2 = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             self.assertTrue(updater.restore_editor_session(ed2, session_dir))
 
             self.assertIsNotNone(ed2.doc)
@@ -349,7 +366,7 @@ class TestSessionCaptureAndRestore(unittest.TestCase):
 
     def test_empty_editor_session_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ed1 = app_main.PDFEditor(skip_first_run=True)
+            ed1 = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             ed1.view_zoom = 1.25
             ed1.apply_zoom()
             ed1.shape_filled = True
@@ -357,7 +374,7 @@ class TestSessionCaptureAndRestore(unittest.TestCase):
             session_dir = os.path.join(tmp, "empty_session")
             updater.capture_editor_session(ed1, session_dir)
 
-            ed2 = app_main.PDFEditor(skip_first_run=True)
+            ed2 = self._track_widget(app_main.PDFEditor(skip_first_run=True))
             self.assertTrue(updater.restore_editor_session(ed2, session_dir))
             self.assertIsNone(ed2.doc)
             self.assertAlmostEqual(ed2.view_zoom, 1.25, places=3)

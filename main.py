@@ -4,6 +4,7 @@ import os
 import platform
 import shutil
 import sys
+import time
 
 try:
     import winreg
@@ -110,6 +111,41 @@ from updater import (
 logger = logging.getLogger(__name__)
 
 
+def _write_update_ack(ack_path, value: str, max_wait_seconds: float = 1.0) -> None:
+    """Atomically write an update acknowledgment status to a validated updater run_* path."""
+    if not ack_path:
+        return
+    ack_tmp = ack_path + ".tmp"
+    if not (is_safe_update_ack_path(ack_path) and is_safe_update_ack_path(ack_tmp)):
+        logger.warning(f"Rejected unsafe --update-ack path: {ack_path}")
+        return
+
+    try:
+        with open(ack_tmp, "w", encoding="utf-8") as ack_f:
+            ack_f.write(value)
+    except OSError as e:
+        logger.error(f"Could not write update ack file: {e}")
+        return
+
+    deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+    try:
+        while True:
+            try:
+                os.replace(ack_tmp, ack_path)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
+    except OSError as e:
+        logger.error(f"Could not write update ack file: {e}")
+        try:
+            if os.path.exists(ack_tmp):
+                os.remove(ack_tmp)
+        except OSError:
+            pass
+
+
 def main() -> int:
     startup_args = parse_startup_args(sys.argv)
     configure_logging(
@@ -123,10 +159,8 @@ def main() -> int:
             icon_path=get_preferred_app_icon_path(),
         )
 
-    cleanup_stale_updater_dirs()
-
     set_windows_app_user_model_id("FlueschPluesch.MinimalPDFEditor")
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     apply_dark_app_style(app)
     app.setOrganizationName("MinimalPDFEditor")
     app.setApplicationName("MinimalPDFEditor")
@@ -134,29 +168,20 @@ def main() -> int:
     window = PDFEditor(skip_first_run=bool(startup_args["restore_session"]))
     window.showMaximized()
 
-    if startup_args["restore_session"]:
+    # Confirm boot to the updater BEFORE session restore (which may pause on a PDF password prompt) (R2-UPD-05)
+    ack_path = startup_args["update_ack"]
+    if ack_path:
+        _write_update_ack(ack_path, "launched")
+
+    restored = False
+    session_dir = startup_args["restore_session"]
+    if session_dir:
         app.processEvents()
-        session_dir = startup_args["restore_session"]
-        restored = False
         if is_safe_update_session_dir(session_dir):
             restored = restore_editor_session(window, session_dir)
         else:
             logger.warning(f"Rejected unsafe --restore-session path: {session_dir}")
         app.processEvents()
-        ack_path = startup_args["update_ack"]
-        if ack_path:
-            if is_safe_update_ack_path(ack_path):
-                try:
-                    ack_tmp = ack_path + ".tmp"
-                    with open(ack_tmp, "w", encoding="utf-8") as ack_f:
-                        ack_f.write("restored" if restored else "failed")
-                    os.replace(ack_tmp, ack_path)
-                except OSError as e:
-                    logger.error(f"Could not write update ack file: {e}")
-            else:
-                logger.warning(f"Rejected unsafe --update-ack path: {ack_path}")
-        if restored and is_safe_update_session_dir(session_dir):
-            shutil.rmtree(session_dir, ignore_errors=True)
     elif startup_args["positional"]:
         file_path = resolve_startup_pdf_path(startup_args["positional"])
         if file_path:
@@ -164,6 +189,22 @@ def main() -> int:
             window.open_pdf_file(file_path)
         else:
             logger.warning(f"Startup file path not found or invalid: {startup_args['positional']}")
+
+    # Update --update-ack with final session restore status when --restore-session was requested (XMOD-04 / R2-UPD-05)
+    if ack_path and session_dir:
+        _write_update_ack(ack_path, "restored" if restored else "failed")
+
+    if session_dir and restored and is_safe_update_session_dir(session_dir):
+        shutil.rmtree(session_dir, ignore_errors=True)
+
+    # Run stale updater/session cleanup AFTER restore & ack, excluding active dirs (XMOD-01)
+    exclude_upd_dir = startup_args["cleanup_updater"] or (
+        os.path.dirname(os.path.abspath(ack_path)) if ack_path else None
+    )
+    cleanup_stale_updater_dirs(
+        exclude_updater_dir=exclude_upd_dir,
+        exclude_session_dir=session_dir,
+    )
 
     if startup_args["cleanup_updater"]:
         schedule_updater_cleanup(startup_args["cleanup_updater"], parent=window)

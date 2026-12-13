@@ -3,8 +3,8 @@ import math
 import os
 
 import pymupdf as fitz
-from PyQt6.QtCore import QSettings, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QTransform
+from PyQt6.QtCore import QEvent, QSettings, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QKeySequence, QTransform
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -56,7 +56,9 @@ class PDFEditor(
         self.setWindowState(Qt.WindowState.WindowMaximized)
         self.setWindowIcon(self.create_app_icon())
 
-        self.settings = QSettings("MyCompany", "PDFEditorApp")
+        self.settings = QSettings(
+            QSettings.defaultFormat(), QSettings.Scope.UserScope, "MyCompany", "PDFEditorApp"
+        )
 
         # Checkbox "Add date to filename" (default: True)
         self.add_date_to_filename = self.settings.value("add_date_to_filename", True, type=bool)
@@ -71,14 +73,24 @@ class PDFEditor(
         self._init_shortcuts()
 
         # Check if we should ask to set as default (only on first start, skipped during update session restore)
+        self._first_run_timer = QTimer(self)
+        self._first_run_timer.setSingleShot(True)
+        self._first_run_timer.timeout.connect(self.check_first_run)
         if not skip_first_run:
-            QTimer.singleShot(500, self.check_first_run)
+            self._first_run_timer.start(500)
 
         self._screen_change_connected = False
 
     def _init_state(self):
         self.doc = None
         self.original_pdf_bytes = None
+        self.pdf_password = None
+        self.pdf_encryption_method = None
+        self.pdf_permissions = None
+        self.pdf_auth_level = 0
+        self.pdf_owner_only_encrypted = False
+        self._last_auth_password = None
+        self._last_auth_level = 0
         self.original_filename = None
         self.pages_modified = False
         self.current_tool = None
@@ -141,6 +153,7 @@ class PDFEditor(
         self.view_zoom = self._clamp_zoom(loaded_zoom)
 
     def closeEvent(self, event):
+        self._first_run_timer.stop()
         self._zoom_rerender_timer.stop()
         self._search_debounce_timer.stop()
         self._history_coalesce_timer.stop()
@@ -168,40 +181,79 @@ class PDFEditor(
             return 1.0
         return max(MIN_VIEW_ZOOM, min(MAX_VIEW_ZOOM, z))
 
+    @staticmethod
+    def _is_spinbox_focus(widget):
+        return isinstance(widget, QAbstractSpinBox) or (
+            isinstance(widget, QLineEdit) and isinstance(widget.parent(), QAbstractSpinBox)
+        )
+
+    @staticmethod
+    def _match_undo_redo_key(event):
+        if event.matches(QKeySequence.StandardKey.Undo):
+            return "undo"
+        if event.matches(QKeySequence.StandardKey.Redo) or (
+            event.key() == Qt.Key.Key_Y and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+        ):
+            return "redo"
+        return None
+
+    def eventFilter(self, obj, event):
+        if self._is_spinbox_focus(obj):
+            etype = event.type()
+            if etype == QEvent.Type.ShortcutOverride:
+                if self._match_undo_redo_key(event) is not None:
+                    # Prevent QDoubleSpinBox/internal QLineEdit from swallowing Ctrl+Z/Ctrl+Y/Ctrl+Shift+Z
+                    event.ignore()
+                    return True
+            elif etype == QEvent.Type.KeyPress:
+                action = self._match_undo_redo_key(event)
+                if action == "undo":
+                    self._on_undo_shortcut()
+                    event.accept()
+                    return True
+                if action == "redo":
+                    self._on_redo_shortcut()
+                    event.accept()
+                    return True
+        return super().eventFilter(obj, event)
+
     def _on_undo_shortcut(self):
         fw = QApplication.focusWidget()
+        if self._is_spinbox_focus(fw):
+            self.undo()
+            return
         if isinstance(fw, QLineEdit):
-            fw.undo()
-            return
-        if isinstance(fw, QAbstractSpinBox):
-            le = fw.lineEdit()
-            if le is not None:
-                le.undo()
-            return
-        if isinstance(fw, QPlainTextEdit):
-            fw.undo()
-            return
+            if fw.isUndoAvailable():
+                fw.undo()
+                return
+        elif isinstance(fw, QPlainTextEdit):
+            if fw.document().isUndoAvailable():
+                fw.undo()
+                return
         self.undo()
 
     def _on_redo_shortcut(self):
         fw = QApplication.focusWidget()
+        if self._is_spinbox_focus(fw):
+            self.redo()
+            return
         if isinstance(fw, QLineEdit):
-            fw.redo()
-            return
-        if isinstance(fw, QAbstractSpinBox):
-            le = fw.lineEdit()
-            if le is not None:
-                le.redo()
-            return
-        if isinstance(fw, QPlainTextEdit):
-            fw.redo()
-            return
+            if fw.isRedoAvailable():
+                fw.redo()
+                return
+        elif isinstance(fw, QPlainTextEdit):
+            if fw.document().isRedoAvailable():
+                fw.redo()
+                return
         self.redo()
 
     def keyPressEvent(self, event):
+        fw = QApplication.focusWidget()
+        in_spinbox = self._is_spinbox_focus(fw)
+        in_text_input = isinstance(fw, (QLineEdit, QPlainTextEdit)) and not in_spinbox
+
         if event.key() == Qt.Key.Key_Escape:
-            fw = QApplication.focusWidget()
-            if not isinstance(fw, (QLineEdit, QAbstractSpinBox, QPlainTextEdit)):
+            if not in_text_input:
                 if self.current_tool or self.is_drawing or self.highlight_drag_start is not None:
                     self.cancel_active_tool()
                     self.view.setFocus()
@@ -212,6 +264,18 @@ class PDFEditor(
                     self.view.setFocus()
                     event.accept()
                     return
+                if in_spinbox:
+                    self.view.setFocus()
+                    event.accept()
+                    return
+
+        if event.key() == Qt.Key.Key_Delete:
+            if not in_text_input and not in_spinbox:
+                if hasattr(self, "scene") and self.scene is not None and self.scene.selectedItems():
+                    self.delete_selected()
+                    event.accept()
+                    return
+
         super().keyPressEvent(event)
 
     def zoom_in(self):
@@ -364,16 +428,26 @@ class PDFEditor(
         return register_default_pdf_editor(self)
 
     def check_first_run(self):
-        if not self.settings.value("asked_for_default", False, type=bool):
-            reply = QMessageBox.question(
-                self,
-                "Set as Default?",
-                "Would you like to set Minimal PDF Editor as your default PDF handler?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
+        if self.settings.value("asked_for_default", False, type=bool):
+            return
+        if not self.isVisible():
+            return
+        if (
+            QApplication.activeModalWidget() is not None
+            or QApplication.activePopupWidget() is not None
+            or not self.isEnabled()
+        ):
+            self._first_run_timer.start(500)
+            return
+        reply = QMessageBox.question(
+            self,
+            "Set as Default?",
+            "Would you like to set Minimal PDF Editor as your default PDF handler?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
 
-            if reply == QMessageBox.StandardButton.Yes:
-                if self.set_as_default_pdf_editor():
-                    self.settings.setValue("asked_for_default", True)
-            elif reply == QMessageBox.StandardButton.No:
+        if reply == QMessageBox.StandardButton.Yes:
+            if self.set_as_default_pdf_editor():
                 self.settings.setValue("asked_for_default", True)
+        elif reply == QMessageBox.StandardButton.No:
+            self.settings.setValue("asked_for_default", True)

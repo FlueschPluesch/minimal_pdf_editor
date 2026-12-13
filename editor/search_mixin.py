@@ -55,7 +55,8 @@ class SearchMixin:
         if hasattr(self, "_search_debounce_timer"):
             self._search_debounce_timer.stop()
         if query is None:
-            query = self.search_input.text().strip()
+            query = self.search_input.text()
+        query = str(query).strip() if query is not None else ""
         if not query:
             self.clear_search()
             return

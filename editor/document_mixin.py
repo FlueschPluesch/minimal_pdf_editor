@@ -8,6 +8,7 @@ from PyQt6.QtGui import QImage, QPixmap, QTransform
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QLineEdit, QMessageBox
 
 from editor.constants import PAGE_SPACING, PDF_ZOOM
+from editor.pdf_fonts import detect_pdf_encryption_method
 from editor.pixmap_items import MovablePixmapItem
 from editor.text_highlight_items import HighlightItem, MovableTextItem
 from editor.widgets import SearchHighlightItem
@@ -34,11 +35,23 @@ class DocumentMixin:
         if file_path:
             self.open_pdf_file(file_path)
 
-    def _authenticate_pdf_doc(self, doc, title="Password Protected PDF"):
+    def _authenticate_pdf_doc(self, doc, filepath="", preset_password=None, title="Password Protected PDF"):
         """Prompt for password if a PyMuPDF document is encrypted; return True if unlocked."""
         if not getattr(doc, "needs_pass", False):
             return True
-        prompt = "This PDF is password-protected. Please enter the password:"
+        if preset_password is not None:
+            try:
+                rc = doc.authenticate(preset_password)
+                if rc:
+                    self._last_auth_password = preset_password
+                    self._last_auth_level = int(rc)
+                    return True
+            except Exception:
+                pass
+        self._last_auth_password = None
+        self._last_auth_level = 0
+        label = f"'{os.path.basename(filepath)}'" if filepath else "This PDF"
+        prompt = f"{label} is password-protected. Please enter the password:"
         while True:
             pwd, ok = QInputDialog.getText(
                 self,
@@ -49,11 +62,23 @@ class DocumentMixin:
             if not ok:
                 return False
             try:
-                if doc.authenticate(pwd):
+                rc = doc.authenticate(pwd)
+                if rc:
+                    self._last_auth_password = pwd
+                    self._last_auth_level = int(rc)
                     return True
             except Exception:
                 pass
             prompt = "Incorrect password. Please try again:"
+
+    def _temp_doc_tobytes(self, temp_doc) -> bytes:
+        """Serialize a mutated working PDF while preserving owner-password-only encryption if active."""
+        tobytes_kwargs = {"garbage": 4, "deflate": True}
+        if getattr(self, "pdf_owner_only_encrypted", False) and bool(
+            (getattr(temp_doc, "metadata", None) or {}).get("encryption")
+        ):
+            tobytes_kwargs["encryption"] = fitz.PDF_ENCRYPT_KEEP
+        return temp_doc.tobytes(**tobytes_kwargs)
 
     def open_pdf_file(self, file_path):
         if not file_path:
@@ -66,15 +91,33 @@ class DocumentMixin:
 
         temp_doc = None
         new_doc = None
+        enc_password = None
+        enc_method = None
+        enc_perms = None
+        enc_auth_level = 0
+        owner_only_encrypted = False
+        outer_was_encrypted = False
         try:
             with open(file_path, "rb") as f:
                 raw_bytes = f.read()
 
             temp_doc = fitz.open("pdf", raw_bytes)
             if temp_doc.needs_pass:
-                if not self._authenticate_pdf_doc(temp_doc, title="Unlock PDF"):
+                if not self._authenticate_pdf_doc(temp_doc, filepath=file_path, title="Unlock PDF"):
                     temp_doc.close()
                     return False
+                outer_was_encrypted = True
+                enc_password = getattr(self, "_last_auth_password", None)
+                enc_auth_level = int(getattr(self, "_last_auth_level", 2) or 2)
+                enc_method = detect_pdf_encryption_method(temp_doc)
+                enc_perms = getattr(temp_doc, "permissions", None)
+                owner_only_encrypted = False
+            elif bool((getattr(temp_doc, "metadata", None) or {}).get("encryption")):
+                owner_only_encrypted = True
+                enc_password = None
+                enc_auth_level = 0
+                enc_method = detect_pdf_encryption_method(temp_doc)
+                enc_perms = getattr(temp_doc, "permissions", None)
 
             emb_names = temp_doc.embfile_names()
             restored_state_json = None
@@ -86,18 +129,52 @@ class DocumentMixin:
                 if not isinstance(parsed_state, dict):
                     raise ValueError("Embedded editor_state is not a JSON object.")
                 new_doc = fitz.open("pdf", orig_bytes)
-                if new_doc.needs_pass and not self._authenticate_pdf_doc(new_doc, title="Unlock Embedded PDF"):
-                    new_doc.close()
-                    temp_doc.close()
-                    return False
+                orig_was_encrypted = bool(new_doc.needs_pass)
+                if orig_was_encrypted:
+                    if not self._authenticate_pdf_doc(
+                        new_doc,
+                        filepath=file_path,
+                        preset_password=enc_password,
+                        title="Unlock Embedded PDF",
+                    ):
+                        new_doc.close()
+                        temp_doc.close()
+                        return False
+                    if enc_password is None:
+                        enc_password = getattr(self, "_last_auth_password", None)
+                        enc_auth_level = int(getattr(self, "_last_auth_level", 2) or 2)
+                        owner_only_encrypted = False
+                    if enc_method is None:
+                        enc_method = detect_pdf_encryption_method(new_doc)
+                    if enc_perms is None:
+                        enc_perms = getattr(new_doc, "permissions", None)
+                elif (
+                    not outer_was_encrypted
+                    and not owner_only_encrypted
+                    and bool((getattr(new_doc, "metadata", None) or {}).get("encryption"))
+                ):
+                    owner_only_encrypted = True
+                    enc_method = detect_pdf_encryption_method(new_doc)
+                    enc_perms = getattr(new_doc, "permissions", None)
                 temp_doc.close()
                 temp_doc = None
-                new_original_bytes = orig_bytes
+                if orig_was_encrypted:
+                    new_original_bytes = new_doc.tobytes()
+                    new_doc.close()
+                    new_doc = fitz.open("pdf", new_original_bytes)
+                else:
+                    new_original_bytes = orig_bytes
                 restored_state_json = state_json
             else:
-                new_doc = temp_doc
-                temp_doc = None
-                new_original_bytes = raw_bytes
+                if outer_was_encrypted:
+                    new_original_bytes = temp_doc.tobytes()
+                    temp_doc.close()
+                    temp_doc = None
+                    new_doc = fitz.open("pdf", new_original_bytes)
+                else:
+                    new_doc = temp_doc
+                    temp_doc = None
+                    new_original_bytes = raw_bytes
         except Exception as e:
             logger.error(f"Failed to open PDF file '{file_path}': {e}", exc_info=True)
             for d in (new_doc, temp_doc):
@@ -119,13 +196,23 @@ class DocumentMixin:
         self.current_pdf_dir = os.path.dirname(os.path.abspath(file_path))
         self.original_filename = os.path.splitext(os.path.basename(file_path))[0]
         self.original_pdf_bytes = new_original_bytes
+        self.pdf_password = enc_password
+        self.pdf_encryption_method = enc_method
+        self.pdf_permissions = enc_perms
+        self.pdf_auth_level = enc_auth_level
+        self.pdf_owner_only_encrypted = owner_only_encrypted
         self.doc = new_doc
         self.pages_modified = False
         self._reset_history_for_new_document()
 
         if restored_state_json is not None:
             self.load_pdf(refresh_search=False)
-            self.restore_state(restored_state_json)
+            if not self.restore_state(restored_state_json):
+                QMessageBox.warning(
+                    self,
+                    "Partial Restore Warning",
+                    "The PDF opened, but its embedded editable annotations could not be fully restored.",
+                )
         else:
             self.load_pdf()
         return True
@@ -316,8 +403,16 @@ class DocumentMixin:
         self.update_page_info()
         if hasattr(self, "floating_menu"):
             self.show_floating_menu()
-        if self.doc and self.pdf_bg_items and len(self.doc) > self._max_hires_pages:
-            self._zoom_rerender_timer.start(80)
+        if self.doc and self.pdf_bg_items:
+            target_scale = self._get_target_pdf_render_scale()
+            visible_pages = self._get_visible_page_indices(buffer_pages=2)
+            needs_rerender = len(self.doc) > self._max_hires_pages or any(
+                (cur := self._page_rendered_scales.get(p)) is None
+                or abs(target_scale - cur) / max(cur, 0.01) >= 0.05
+                for p in visible_pages
+            )
+            if needs_rerender:
+                self._zoom_rerender_timer.start(80)
 
     def _get_page_for_y_nearest(self, y_pos):
         if not self.page_rects:
@@ -391,6 +486,15 @@ class DocumentMixin:
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
+            try:
+                with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+                    temp_doc.delete_page(page_to_delete)
+                    new_bytes = self._temp_doc_tobytes(temp_doc)
+            except Exception as e:
+                logger.error(f"Failed to delete page {page_to_delete + 1}: {e}", exc_info=True)
+                QMessageBox.critical(self, "Error Deleting Page", f"Could not delete page {page_to_delete + 1}:\n\n{e}")
+                return
+
             self.save_to_history()
             state_json = self.get_state()
             item_centers = self._collect_item_center_ys()
@@ -414,10 +518,6 @@ class DocumentMixin:
 
             state["items"] = new_items
             modified_state_json = json.dumps(state)
-
-            with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
-                temp_doc.delete_page(page_to_delete)
-                new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
 
             self._close_doc()
             self.original_pdf_bytes = new_bytes
@@ -463,7 +563,7 @@ class DocumentMixin:
                     )
                     with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
                         temp_doc.insert_pdf(insert_doc, start_at=insert_idx)
-                        new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
+                        new_bytes = self._temp_doc_tobytes(temp_doc)
             except Exception as e:
                 logger.error(f"Failed to insert PDF '{file_path}': {e}", exc_info=True)
                 QMessageBox.critical(self, "Error Inserting PDF", f"Could not insert PDF file:\n{file_path}\n\n{e}")
@@ -506,25 +606,30 @@ class DocumentMixin:
         )
 
         if ok:
-            self.save_to_history()
             insert_idx = insert_after
+            try:
+                with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+                    # determine width and height from the previous page, or first page
+                    ref_page_idx = insert_idx - 1 if insert_idx > 0 else 0
+                    if ref_page_idx < len(temp_doc):
+                        w, h = temp_doc[ref_page_idx].rect.width, temp_doc[ref_page_idx].rect.height
+                    else:
+                        w, h = 595.0, 842.0  # A4
+
+                    new_page = temp_doc.new_page(pno=insert_idx, width=w, height=h)
+                    height_to_shift = self._page_scene_height(new_page) + PAGE_SPACING
+                    new_bytes = self._temp_doc_tobytes(temp_doc)
+            except Exception as e:
+                logger.error(f"Failed to add blank page at {insert_idx}: {e}", exc_info=True)
+                QMessageBox.critical(self, "Error Adding Page", f"Could not add blank page:\n\n{e}")
+                return
+
+            self.save_to_history()
 
             # Save state
             state_json = self.get_state()
             item_centers = self._collect_item_center_ys()
             state = json.loads(state_json)
-
-            with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
-                # determine width and height from the previous page, or first page
-                ref_page_idx = insert_idx - 1 if insert_idx > 0 else 0
-                if ref_page_idx < len(temp_doc):
-                    w, h = temp_doc[ref_page_idx].rect.width, temp_doc[ref_page_idx].rect.height
-                else:
-                    w, h = 595.0, 842.0  # A4
-
-                new_page = temp_doc.new_page(pno=insert_idx, width=w, height=h)
-                height_to_shift = self._page_scene_height(new_page) + PAGE_SPACING
-                new_bytes = temp_doc.tobytes(garbage=4, deflate=True)
 
             for idx, item in enumerate(state.get("items", [])):
                 center_y = item_centers[idx] if idx < len(item_centers) else item["y"]

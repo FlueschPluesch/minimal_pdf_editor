@@ -17,6 +17,7 @@ if _TESTS_DIR not in sys.path:
 
 from updater_test_helpers import (
     _LocalTestServer,
+    _env_isolation,
     _get_qapp,
     _make_minimal_pe,
     _process_events_until,
@@ -31,6 +32,12 @@ from PyQt6.QtWidgets import QApplication
 class TestAutoUpdateWindowCancellation(unittest.TestCase):
     def setUp(self):
         _get_qapp()
+        _env_isolation.reset_isolated_qsettings()
+        self.addCleanup(_env_isolation.reset_isolated_qsettings)
+
+    def _track_widget(self, widget):
+        self.addCleanup(_env_isolation.destroy_qt_widget, widget)
+        return widget
 
     def test_auto_update_window_cancel_shows_cancelled_state_and_primary_restore(self):
         """Cancelling during download shows 'Update Cancelled' (not 'Update Failed') and highlights Restore."""
@@ -76,7 +83,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                     "allow_insecure_local": True,
                     "visual_pause_seconds": 0.0,
                 }
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win.show()
                 self.assertTrue(_process_events_until(lambda: send_started.is_set(), timeout=5.0))
                 win.btn_cancel_or_close.click()
@@ -138,7 +145,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                     "allow_insecure_local": True,
                     "visual_pause_seconds": 0.0,
                 }
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win.show()
                 self.assertTrue(
                     _process_events_until(
@@ -147,10 +154,10 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                     )
                 )
 
-                # Press Escape during Step 2 (download)
+                # Press Escape during Step 2 (download) — asserts synchronous cancelling state before
+                # draining queued worker step_cancelled signals via _process_events_until below
                 esc_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
                 QApplication.sendEvent(win, esc_ev)
-                _get_qapp().processEvents()
 
                 # Window MUST remain visible while cancelling (not silently rejected/closed)
                 self.assertTrue(win.isVisible())
@@ -160,8 +167,8 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                 # Second Escape while still cancelling must also keep the window open
                 esc_ev2 = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
                 QApplication.sendEvent(win, esc_ev2)
-                _get_qapp().processEvents()
                 self.assertTrue(win.isVisible())
+                self.assertEqual(win.lbl_footer_status.text(), "Cancelling update...")
 
                 release_stream.set()
                 self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
@@ -205,7 +212,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
 
             with mock.patch.object(updater, "is_file_writable_unlocked", return_value=False):
                 # 1. Escape during Step 1
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win.show()
                 self.assertTrue(
                     _process_events_until(lambda: win.step_rows[0].state == "active", timeout=5.0)
@@ -221,7 +228,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                 win.close()
 
                 # 2. Window-X close event during Step 1
-                win2 = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win2 = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win2.show()
                 self.assertTrue(
                     _process_events_until(lambda: win2.step_rows[0].state == "active", timeout=5.0)
@@ -283,7 +290,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                 with mock.patch.object(
                     updater, "replace_executable_safely", side_effect=paused_replace
                 ), mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch):
-                    win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                    win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                     win.show()
                     self.assertTrue(
                         _process_events_until(
@@ -355,7 +362,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                 return p
 
             with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch):
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win.show()
                 try:
                     self.assertTrue(
@@ -396,12 +403,21 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                     self.assertEqual(win.lbl_footer_status.text(), footer_before)
                     self.assertNotIn("Cancelling", win.lbl_footer_status.text())
 
-                    # 3. Genuine Windows WM_CLOSE (spontaneous window X click) -> must be ignored
-                    if sys.platform == "win32":
+                    # 3. Genuine Windows WM_CLOSE (when running on real Win32 QPA) + QWidget.close() path -> must be ignored
+                    self.assertFalse(win.close(), "win.close() must return False while Step 4 is non-cancellable")
+                    _get_qapp().processEvents()
+                    self.assertTrue(win.isVisible())
+                    self.assertEqual(win.lbl_footer_status.text(), footer_before)
+                    self.assertNotIn("Cancelling", win.lbl_footer_status.text())
+
+                    if sys.platform == "win32" and _get_qapp().platformName().lower() == "windows":
                         import ctypes
 
                         WM_CLOSE = 0x0010
-                        ctypes.windll.user32.SendMessageW(int(win.winId()), WM_CLOSE, 0, 0)
+                        user32 = ctypes.WinDLL("user32", use_last_error=True)
+                        wid = int(win.winId())
+                        self.assertTrue(user32.IsWindow(wid), f"Expected real Win32 HWND, got {wid}")
+                        user32.SendMessageW(wid, WM_CLOSE, 0, 0)
                         _get_qapp().processEvents()
                         self.assertTrue(win.isVisible())
                         self.assertEqual(win.lbl_footer_status.text(), footer_before)
@@ -480,7 +496,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
             }
             try:
                 with mock.patch.object(updater.time, "sleep", side_effect=_deterministic_pause_sleep):
-                    win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                    win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                     win.show()
                     self.assertTrue(
                         _process_events_until(
@@ -530,7 +546,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                     "allow_insecure_local": True,
                     "visual_pause_seconds": 0.0,
                 }
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 win.show()
                 self.assertTrue(
                     _process_events_until(lambda: win.step_rows[0].state == "active", timeout=5.0)
@@ -630,7 +646,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                     return p
 
                 with mock.patch.object(updater, "launch_updated_app", side_effect=fake_launch):
-                    win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                    win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                     win.show()
                     self.assertTrue(
                         _process_events_until(
@@ -689,7 +705,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                     "pids_to_wait": [],
                     "allow_insecure_local": True,
                 }
-                win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                 # Use a deterministic longer start timer so slow CI machines never race 50ms
                 orig_start = win._start_timer.start
                 with mock.patch.object(win._start_timer, "start", side_effect=lambda _ms: orig_start(5000)):
@@ -770,7 +786,7 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                     "replace_executable_safely",
                     side_effect=updater.UpdateStepError(2, "Simulated replace failure"),
                 ):
-                    win = updater.AutoUpdateWindow(manifest, auto_close_ms=-1)
+                    win = self._track_widget(updater.AutoUpdateWindow(manifest, auto_close_ms=-1))
                     win.show()
                     self.assertTrue(_process_events_until(lambda: win._finished, timeout=10.0))
                     self.assertEqual(win.lbl_header.text(), "Update Failed")
@@ -790,10 +806,11 @@ class TestAutoUpdateWindowCancellation(unittest.TestCase):
                         win.btn_cancel_or_close,
                         QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier),
                     )
-                    _get_qapp().processEvents()
 
+                    # Assert synchronous cancelling state before draining queued worker step_cancelled
                     self.assertTrue(win.isVisible())
                     self.assertEqual(win.lbl_footer_status.text(), "Cancelling update...")
+                    self.assertFalse(win.btn_cancel_or_close.isEnabled())
                     # Late queued step_started(1) must not overwrite 'Cancelling update...'
                     win._on_step_started(1, "Downloading...")
                     self.assertEqual(win.lbl_footer_status.text(), "Cancelling update...")
