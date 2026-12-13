@@ -330,4 +330,3 @@ def detect_pdf_encryption_method(pdf_doc) -> int:
     if "RC4" in enc and "40" in enc:
         return fitz.PDF_ENCRYPT_RC4_40
     return fitz.PDF_ENCRYPT_AES_256
-
