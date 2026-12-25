@@ -47,7 +47,7 @@ def render_shape_mark_pixmap(item_type, color, border_width, filled=False):
         painter.end()
         return pixmap, float(pad)
 
-    if item_type in ("rect", "circle", "triangle", "line"):
+    if item_type in ("rect", "circle", "triangle", "line", "arrow"):
         pad = compute_shape_margin(bw)
         size = SHAPE_INNER_SIZE + 2 * pad
         pixmap = QPixmap(size, size)
@@ -74,6 +74,21 @@ def render_shape_mark_pixmap(item_type, color, border_width, filled=False):
                     ]
                 )
                 painter.drawPolygon(poly)
+        elif item_type == "arrow":
+            mid_y = pad + SHAPE_INNER_SIZE / 2.0
+            head_len = 14.0
+            head_half_h = 9.0
+            painter.drawLine(QPointF(pad, mid_y), QPointF(pad + SHAPE_INNER_SIZE - head_len * 0.7, mid_y))
+            head = QPolygonF(
+                [
+                    QPointF(pad + SHAPE_INNER_SIZE, mid_y),
+                    QPointF(pad + SHAPE_INNER_SIZE - head_len, mid_y - head_half_h),
+                    QPointF(pad + SHAPE_INNER_SIZE - head_len, mid_y + head_half_h),
+                ]
+            )
+            painter.setBrush(color)
+            painter.setPen(QPen(color, max(1.0, bw * 0.3)))
+            painter.drawPolygon(head)
         else:
             mid_y = pad + SHAPE_INNER_SIZE // 2
             painter.drawLine(pad, mid_y, pad + SHAPE_INNER_SIZE, mid_y)
@@ -104,7 +119,7 @@ class MovablePixmapItem(QGraphicsPixmapItem):
         self._orig_pos_snap = None
         self._orig_scale_x_snap = None
         self._orig_scale_y_snap = None
-        if item_type in ("rect", "circle", "triangle", "line"):
+        if item_type in ("rect", "circle", "triangle", "line", "arrow"):
             if pixmap is not None and not pixmap.isNull() and pixmap.width() >= SHAPE_INNER_SIZE:
                 self.draw_margin = max(5.0, (pixmap.width() - SHAPE_INNER_SIZE) / 2.0)
             else:
@@ -193,7 +208,7 @@ class MovablePixmapItem(QGraphicsPixmapItem):
             return
         self.prepareGeometryChange()
         bw = getattr(self, "border_width", 3)
-        if self.type_str in ("check", "cross", "rect", "circle", "triangle", "line"):
+        if self.type_str in ("check", "cross", "rect", "circle", "triangle", "line", "arrow"):
             existing_pm = self.pixmap()
             has_existing = not existing_pm.isNull() and existing_pm.width() > 0 and existing_pm.height() > 0
             old_w = existing_pm.width() if has_existing else 0

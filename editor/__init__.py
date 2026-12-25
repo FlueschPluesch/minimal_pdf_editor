@@ -1,5 +1,6 @@
 """Modular PDF editor package for Minimal PDF Editor."""
 
+from editor.attachments_dialog import AttachmentsDialog
 from editor.constants import (
     DPI,
     FONT_LIST,
@@ -10,7 +11,18 @@ from editor.constants import (
     PDF_ZOOM,
     PROJECT_ROOT,
 )
+from editor.crop_dialog import CropAndNormalizeDialog
+from editor.export_dialog import ExportFinalDialog
+from editor.forms_mixin import FormFieldHighlightItem
+from editor.image_export_dialog import ExportPagesImagesDialog
+from editor.metadata_dialog import DocumentMetadataDialog
+from editor.pages_sidebar import PagesSidebarWidget
 from editor.pixmap_items import MovablePixmapItem
+from editor.redaction_item import RedactionItem
+from editor.security_dialog import PDFSecurityDialog
+from editor.signature_pad import SignaturePadDialog
+from editor.viewer_mixin import TextSelectionHighlightItem
+from editor.watermark_dialog import WatermarkAndPageNumbersDialog
 from editor.runtime import (
     IS_UPDATER_MODE,
     LOG_PATH,
@@ -32,15 +44,28 @@ from editor.runtime import (
     set_windows_app_user_model_id,
 )
 from editor.text_highlight_items import CommentBoxItem, HighlightItem, MovableTextItem
-from editor.widgets import FloatingMenu, PDFGraphicsView, SearchHighlightItem, SearchLineEdit, create_arrow_icon
+from editor.widgets import (
+    FloatingMenu,
+    MultiSelectFloatingMenu,
+    PDFGraphicsView,
+    SearchHighlightItem,
+    SearchLineEdit,
+    create_arrow_icon,
+)
 from editor.window import PDFEditor
 
 __all__ = [
+    "AttachmentsDialog",
     "CommentBoxItem",
+    "CropAndNormalizeDialog",
     "DPI",
     "DarkFusionProxyStyle",
+    "DocumentMetadataDialog",
+    "ExportFinalDialog",
+    "ExportPagesImagesDialog",
     "FONT_LIST",
     "FloatingMenu",
+    "FormFieldHighlightItem",
     "HighlightItem",
     "IS_UPDATER_MODE",
     "LOG_PATH",
@@ -49,13 +74,20 @@ __all__ = [
     "MIN_VIEW_ZOOM",
     "MovablePixmapItem",
     "MovableTextItem",
+    "MultiSelectFloatingMenu",
     "PAGE_SPACING",
     "PDFEditor",
     "PDFGraphicsView",
+    "PDFSecurityDialog",
     "PDF_ZOOM",
     "PROJECT_ROOT",
+    "PagesSidebarWidget",
+    "RedactionItem",
     "SearchHighlightItem",
     "SearchLineEdit",
+    "SignaturePadDialog",
+    "TextSelectionHighlightItem",
+    "WatermarkAndPageNumbersDialog",
     "apply_dark_app_style",
     "configure_logging",
     "create_arrow_icon",

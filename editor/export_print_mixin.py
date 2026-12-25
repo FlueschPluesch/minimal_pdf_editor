@@ -8,9 +8,12 @@ import tempfile
 import pymupdf as fitz
 from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
 from PyQt6.QtGui import QColor, QFontMetricsF, QImage, QPageLayout, QPainter
-from PyQt6.QtWidgets import QFileDialog, QMessageBox
+from PyQt6.QtWidgets import QDialog, QFileDialog, QMessageBox
 
 from editor.constants import DPI, PDF_ZOOM
+from editor.export_dialog import ExportFinalDialog, format_file_size
+from editor.export_helpers import export_text_item_to_page, export_vector_arrow_to_page
+from editor.forms_mixin import FormFieldHighlightItem
 from editor.pdf_fonts import (
     _measure_unicode_text_length,
     _normalize_page_for_export,
@@ -18,7 +21,10 @@ from editor.pdf_fonts import (
     _write_unicode_line,
 )
 from editor.pixmap_items import MovablePixmapItem
+from editor.redaction_item import RedactionItem
 from editor.text_highlight_items import HighlightItem, MovableTextItem
+from editor.viewer_mixin import TextSelectionHighlightItem
+from editor.welcome_widget import record_recent_file
 from editor.widgets import SearchHighlightItem
 
 logger = logging.getLogger(__name__)
@@ -61,10 +67,12 @@ class ExportPrintMixin:
                 continue
             if item is self.highlight_preview_item:
                 continue
-            if isinstance(item, SearchHighlightItem):
+            if item is getattr(self, "redaction_preview_item", None):
                 continue
-            # Any user-added element (including highlights/comments) counts as a modification
-            if isinstance(item, (MovableTextItem, MovablePixmapItem, HighlightItem)):
+            if isinstance(item, (SearchHighlightItem, TextSelectionHighlightItem, FormFieldHighlightItem)):
+                continue
+            # Any user-added element (including highlights/comments/redactions) counts as a modification
+            if isinstance(item, (MovableTextItem, MovablePixmapItem, HighlightItem, RedactionItem)):
                 has_modifications = True
                 if isinstance(item, MovablePixmapItem) and item.type_str == "signature":
                     has_signature = True
@@ -77,34 +85,167 @@ class ExportPrintMixin:
 
         return base + suffix + ".pdf"
 
+    def _get_suggested_save_path(self) -> str:
+        suggested_name = self._build_save_filename() or "Document.pdf"
+        if self.session_save_dir:
+            return os.path.join(self.session_save_dir, suggested_name)
+        if self.current_pdf_dir:
+            return os.path.join(self.current_pdf_dir, suggested_name)
+        return suggested_name
+
+    def _has_redactions(self) -> bool:
+        if not hasattr(self, "scene") or self.scene is None:
+            return False
+        return any(isinstance(it, RedactionItem) for it in self.scene.items())
+
+    def _confirm_editable_save_with_redactions(self) -> str:
+        """Warn user before saving an editable PDF that contains redactions.
+
+        Returns 'export', 'save_editable', or 'cancel'.
+        """
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Redactions Present")
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setText(
+            "This document contains permanent redaction areas.\n\n"
+            "• 'Export Clean Redacted PDF' permanently removes redacted data and strips the embedded original "
+            "(safe to share).\n"
+            "• 'Save Editable Project' keeps the original PDF embedded so you can still adjust redactions later "
+            "(DO NOT share this file)."
+        )
+        btn_export = msg.addButton("📤 Export Clean Redacted PDF", QMessageBox.ButtonRole.AcceptRole)
+        btn_editable = msg.addButton("💾 Save Editable Project", QMessageBox.ButtonRole.ActionRole)
+        msg.addButton(QMessageBox.StandardButton.Cancel)
+        msg.setDefaultButton(btn_export)
+        msg.exec()
+        clicked = msg.clickedButton()
+        if clicked == btn_export:
+            return "export"
+        if clicked == btn_editable:
+            return "save_editable"
+        return "cancel"
+
     def save_pdf(self):
         if not self.doc:
-            return
+            return False
         if len(self.doc) == 0:
             QMessageBox.warning(self, "Warning", "Cannot save a PDF with zero pages.")
-            return
+            return False
 
-        suggested_name = self._build_save_filename()
+        if self._has_redactions():
+            choice = self._confirm_editable_save_with_redactions()
+            if choice == "export":
+                return self.export_final_pdf()
+            if choice != "save_editable":
+                return False
 
-        # Determine initial path (session save dir > current pdf dir > filename only)
-        if self.session_save_dir:
-            initial_path = os.path.join(self.session_save_dir, suggested_name)
-        elif self.current_pdf_dir:
-            initial_path = os.path.join(self.current_pdf_dir, suggested_name)
-        else:
-            initial_path = suggested_name
+        # Protect the untouched original file on first save; subsequent Ctrl+S saves directly to last_saved_path
+        last_saved = getattr(self, "last_saved_path", None)
+        if last_saved:
+            if self.save_pdf_to_path(last_saved):
+                self.session_save_dir = os.path.dirname(os.path.abspath(last_saved))
+                if hasattr(self, "mark_clean"):
+                    self.mark_clean()
+                return True
+            return False
 
+        return self.save_pdf_as(_skip_redaction_warning=True)
+
+    def save_pdf_as(self, *, _skip_redaction_warning: bool = False):
+        if not self.doc:
+            return False
+        if len(self.doc) == 0:
+            QMessageBox.warning(self, "Warning", "Cannot save a PDF with zero pages.")
+            return False
+
+        if not _skip_redaction_warning and self._has_redactions():
+            choice = self._confirm_editable_save_with_redactions()
+            if choice == "export":
+                return self.export_final_pdf()
+            if choice != "save_editable":
+                return False
+
+        initial_path = self._get_suggested_save_path()
         file_path, _ = QFileDialog.getSaveFileName(self, "Save PDF", initial_path, "PDF Files (*.pdf)")
         if not file_path:
-            return
+            return False
         if not file_path.lower().endswith(".pdf"):
             file_path += ".pdf"
 
         if self.save_pdf_to_path(file_path):
-            self.session_save_dir = os.path.dirname(os.path.abspath(file_path))
+            abs_path = os.path.abspath(file_path)
+            self.session_save_dir = os.path.dirname(abs_path)
+            self.last_saved_path = abs_path
+            self.current_file_path = abs_path
+            self.original_filename = os.path.splitext(os.path.basename(abs_path))[0]
+            record_recent_file(getattr(self, "settings", None), abs_path)
+            if hasattr(self, "mark_clean"):
+                self.mark_clean()
+            if hasattr(self, "refresh_recent_files_ui"):
+                self.refresh_recent_files_ui()
+            return True
+        return False
 
-    def save_pdf_to_path(self, file_path):
-        """Export the current PDF and all editable annotations atomically to file_path."""
+    def export_final_pdf(self):
+        """Export a clean, share-ready PDF (flat by default, without hidden project attachments)."""
+        if not self.doc:
+            return False
+        if len(self.doc) == 0:
+            QMessageBox.warning(self, "Warning", "Cannot export a PDF with zero pages.")
+            return False
+
+        has_redactions = self._has_redactions()
+        has_forms = bool(hasattr(self, "has_interactive_form_fields") and self.has_interactive_form_fields())
+        dlg = ExportFinalDialog(self, has_redactions=has_redactions, has_forms=has_forms)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        opts = dlg.get_options()
+
+        initial_path = self._get_suggested_save_path()
+        file_path, _ = QFileDialog.getSaveFileName(self, "Export Clean PDF", initial_path, "PDF Files (*.pdf)")
+        if not file_path:
+            return False
+        if not file_path.lower().endswith(".pdf"):
+            file_path += ".pdf"
+
+        ok = self.save_pdf_to_path(
+            file_path,
+            flatten=True if has_redactions else opts["flatten"],
+            scrub_metadata=opts["scrub_metadata"],
+            subset_fonts=opts["subset_fonts"],
+            compress_images=opts["compress_images"],
+            flatten_forms=opts.get("flatten_forms", False),
+        )
+        if ok:
+            abs_path = os.path.abspath(file_path)
+            self.session_save_dir = os.path.dirname(abs_path)
+            if hasattr(self, "mark_clean"):
+                self.mark_clean()
+            size_text = ""
+            try:
+                size_text = f"\nFile size: {format_file_size(os.path.getsize(abs_path))}"
+            except OSError:
+                pass
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Clean PDF exported successfully:\n{abs_path}{size_text}",
+            )
+            return True
+        return False
+
+    def save_pdf_to_path(
+        self,
+        file_path,
+        *,
+        flatten: bool = False,
+        scrub_metadata: bool = False,
+        subset_fonts: bool = True,
+        compress_images: dict | None = None,
+        page_indices: list[int] | None = None,
+        flatten_forms: bool = False,
+    ):
+        """Export the current PDF and annotations atomically to file_path."""
         if not self.doc or len(self.doc) == 0 or not self.original_pdf_bytes:
             return False
 
@@ -195,6 +336,7 @@ class ExportPrintMixin:
                 )
 
             # Iterate through items in REVERSED order (back to front) to respect exact scene Z-order in PDF export
+            redactions_by_page: dict[int, list] = {}
             for item in reversed(self.scene.items()):
                 if item in self.pdf_bg_items:
                     continue
@@ -202,9 +344,11 @@ class ExportPrintMixin:
                     continue
                 if item is self.highlight_preview_item:
                     continue
+                if item is getattr(self, "redaction_preview_item", None):
+                    continue
                 if item is self.current_drawing_path:
                     continue
-                if isinstance(item, SearchHighlightItem):
+                if isinstance(item, (SearchHighlightItem, TextSelectionHighlightItem, FormFieldHighlightItem)):
                     continue
 
                 item_id = id(item)
@@ -241,8 +385,18 @@ class ExportPrintMixin:
                 start_y = page_info["start_y"]
                 page = out_doc[page_num]
 
+                if isinstance(item, RedactionItem):
+                    r = item.rect()
+                    pos = item.scenePos()
+                    x0 = max(0.0, (pos.x() + r.x()) / PDF_ZOOM)
+                    y0 = max(0.0, (pos.y() + r.y() - start_y) / PDF_ZOOM)
+                    x1 = min(page.rect.width, (pos.x() + r.x() + r.width()) / PDF_ZOOM)
+                    y1 = min(page.rect.height, (pos.y() + r.y() + r.height() - start_y) / PDF_ZOOM)
+                    if x1 > x0 and y1 > y0:
+                        redactions_by_page.setdefault(page_num, []).append(fitz.Rect(x0, y0, x1, y1))
+                    continue
+
                 if isinstance(item, MovableTextItem):
-                    text = item.toPlainText()
                     color = item.defaultTextColor()
                     r, g, b, _ = color.getRgbF()
                     fitz_color = (r, g, b)
@@ -254,14 +408,12 @@ class ExportPrintMixin:
 
                     is_bold = getattr(item, "font_bold", False)
                     is_italic = getattr(item, "font_italic", False)
-                    is_underline = getattr(item, "font_underline", False)
                     font_chain = _resolve_unicode_font_chain(
                         getattr(item, "font_family", "Courier New"),
                         bold=is_bold,
                         italic=is_italic,
                     )
 
-                    # Compute exact unrotated scaled top-left around the true scene pivot
                     origin = item.transformOriginPoint()
                     center_scene = item.mapToScene(origin)
                     unrot_tl_x = center_scene.x() - origin.x() * scale
@@ -276,51 +428,19 @@ class ExportPrintMixin:
                         cy = (center_scene.y() - start_y) / PDF_ZOOM
                         morph = (fitz.Point(cx, cy), fitz.Matrix(-rot))
 
-                    lines = text.split("\n")
-                    for i, line_text in enumerate(lines):
-                        line_ascent_scene = (fm.ascent() + i * fm.lineSpacing()) * scale
-                        line_pdf_y = pdf_y + (line_ascent_scene / PDF_ZOOM)
-
-                        if item.letter_spacing == 0.0:
-                            _write_unicode_line(
-                                page,
-                                pdf_x,
-                                line_pdf_y,
-                                line_text,
-                                font_chain,
-                                pdf_font_size,
-                                fitz_color,
-                                morph=morph,
-                                page_font_cache=page_font_cache,
-                            )
-                            line_width_pdf = _measure_unicode_text_length(line_text, font_chain, pdf_font_size)
-                        else:
-                            char_advances = [(fm.horizontalAdvance(ch) * scale) / PDF_ZOOM for ch in line_text]
-                            _write_unicode_line(
-                                page,
-                                pdf_x,
-                                line_pdf_y,
-                                line_text,
-                                font_chain,
-                                pdf_font_size,
-                                fitz_color,
-                                morph=morph,
-                                char_advances=char_advances,
-                                page_font_cache=page_font_cache,
-                            )
-                            line_width_pdf = sum(char_advances)
-
-                        if is_underline and line_text:
-                            underline_y_scene = (fm.ascent() + 2 + i * fm.lineSpacing()) * scale
-                            underline_pdf_y = pdf_y + (underline_y_scene / PDF_ZOOM)
-                            pdf_x_end = pdf_x + line_width_pdf
-                            page.draw_line(
-                                fitz.Point(pdf_x, underline_pdf_y),
-                                fitz.Point(pdf_x_end, underline_pdf_y),
-                                color=fitz_color,
-                                width=1.0 * scale / PDF_ZOOM,
-                                morph=morph,
-                            )
+                    export_text_item_to_page(
+                        page,
+                        item,
+                        pdf_x=pdf_x,
+                        pdf_y=pdf_y,
+                        fm=fm,
+                        scale=scale,
+                        pdf_font_size=pdf_font_size,
+                        font_chain=font_chain,
+                        fitz_color=fitz_color,
+                        morph=morph,
+                        page_font_cache=page_font_cache,
+                    )
 
                 elif isinstance(item, HighlightItem):
                     r = item.rect()
@@ -355,7 +475,7 @@ class ExportPrintMixin:
                         cy = (center_scene.y() - start_y) / PDF_ZOOM
                         morph = (fitz.Point(cx, cy), fitz.Matrix(-rot))
 
-                    if item.type_str in ["rect", "circle", "triangle", "line"]:
+                    if item.type_str in ["rect", "circle", "triangle", "line", "arrow"]:
                         qc = item.color if isinstance(item.color, QColor) else QColor(item.color)
                         fitz_color = (qc.redF(), qc.greenF(), qc.blueF())
                         fill_color = fitz_color if getattr(item, "filled", False) else None
@@ -363,7 +483,11 @@ class ExportPrintMixin:
                         if raw_bw <= 0.0:
                             width = 1.0 / PDF_ZOOM
                         else:
-                            stroke_scale = abs(scale_y) if item.type_str == "line" else min(abs(scale_x), abs(scale_y))
+                            stroke_scale = (
+                                abs(scale_y)
+                                if item.type_str in ("line", "arrow")
+                                else min(abs(scale_x), abs(scale_y))
+                            )
                             if stroke_scale <= 0.0:
                                 stroke_scale = avg_scale if avg_scale > 0.0 else 1.0
                             width = raw_bw * stroke_scale / PDF_ZOOM
@@ -389,6 +513,17 @@ class ExportPrintMixin:
                                 fill=fill_color,
                                 width=width,
                                 closePath=True,
+                                morph=morph,
+                            )
+                        elif item.type_str == "arrow":
+                            export_vector_arrow_to_page(
+                                page,
+                                inner_x=inner_x,
+                                inner_y=inner_y,
+                                inner_w=inner_w,
+                                inner_h=inner_h,
+                                fitz_color=fitz_color,
+                                width=width,
                                 morph=morph,
                             )
                         elif item.type_str == "line":
@@ -471,13 +606,66 @@ class ExportPrintMixin:
                         export_img.save(buffer, "PNG")
                         page.insert_image(pdf_rect, stream=bytes(byte_array.data()), keep_proportion=False)
 
-            state_json = self.get_state()
+            # Permanently apply all true redactions (destroys underlying PDF text, images, vectors, and overlaid text)
+            for r_pnum, r_rects in redactions_by_page.items():
+                r_page = out_doc[r_pnum]
+                for r_rect in r_rects:
+                    r_page.add_redact_annot(r_rect, fill=(0, 0, 0))
+                r_page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                    graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED,
+                    text=fitz.PDF_REDACT_TEXT_REMOVE,
+                )
+
+            if page_indices is not None:
+                out_doc.select(list(page_indices))
+
+            if flatten_forms:
+                try:
+                    out_doc.bake(annots=False, widgets=True)
+                except Exception:
+                    logger.warning("Form flattening skipped due to non-fatal error", exc_info=True)
+
+            if subset_fonts:
+                try:
+                    out_doc.subset_fonts()
+                except Exception:
+                    logger.warning("Font subsetting skipped due to non-fatal error", exc_info=True)
+
+            if isinstance(compress_images, dict) and compress_images:
+                try:
+                    out_doc.rewrite_images(**compress_images)
+                except Exception:
+                    logger.warning("Image compression skipped due to non-fatal error", exc_info=True)
+
             existing_embs = set(out_doc.embfile_names())
             for emb_name in ("original_pdf", "editor_state"):
                 if emb_name in existing_embs:
                     out_doc.embfile_del(emb_name)
-            out_doc.embfile_add("original_pdf", self.original_pdf_bytes, filename="original.pdf")
-            out_doc.embfile_add("editor_state", state_json.encode("utf-8"), filename="state.json")
+            if not flatten:
+                state_json = self.get_state()
+                out_doc.embfile_add("original_pdf", self.original_pdf_bytes, filename="original.pdf")
+                out_doc.embfile_add("editor_state", state_json.encode("utf-8"), filename="state.json")
+
+            if scrub_metadata:
+                try:
+                    out_doc.scrub(
+                        attached_files=False,
+                        clean_pages=False,
+                        embedded_files=False,
+                        hidden_text=False,
+                        javascript=False,
+                        metadata=True,
+                        redactions=False,
+                        redact_images=0,
+                        remove_links=False,
+                        reset_fields=False,
+                        reset_responses=False,
+                        thumbnails=True,
+                        xml_metadata=True,
+                    )
+                except Exception:
+                    logger.warning("Metadata scrubbing skipped due to non-fatal error", exc_info=True)
 
             target_dir = os.path.dirname(os.path.abspath(file_path)) or "."
             os.makedirs(target_dir, exist_ok=True)
@@ -500,7 +688,10 @@ class ExportPrintMixin:
                 if isinstance(enc_perms, int):
                     save_kwargs["permissions"] = enc_perms
             elif getattr(self, "pdf_owner_only_encrypted", False):
-                if bool((getattr(out_doc, "metadata", None) or {}).get("encryption")):
+                if (
+                    not getattr(self, "pdf_security_modified", False)
+                    and bool((getattr(out_doc, "metadata", None) or {}).get("encryption"))
+                ):
                     save_kwargs["encryption"] = fitz.PDF_ENCRYPT_KEEP
                 else:
                     save_kwargs.update(
@@ -533,18 +724,33 @@ class ExportPrintMixin:
             QMessageBox.critical(self, "Error Saving PDF", f"Could not save PDF file:\n{file_path}\n\n{e}")
             return False
 
+    def _build_printer(self):
+        from PyQt6.QtPrintSupport import QPrinter
+
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setDocName(self.original_filename or "Document")
+        return printer
+
+    def print_preview_pdf(self):
+        """Show a native Print Preview dialog before sending pages to a printer."""
+        if not self.doc or not self.page_rects:
+            return
+        from PyQt6.QtPrintSupport import QPrintPreviewDialog
+
+        printer = self._build_printer()
+        preview = QPrintPreviewDialog(printer, self)
+        preview.setWindowTitle("Print Preview — Minimal PDF Editor")
+        preview.resize(1000, 760)
+        preview.paintRequested.connect(lambda pr: self._render_document_to_printer(pr))
+        preview.exec()
+
     def print_pdf(self):
         if not self.doc or not self.page_rects:
             return
 
         from PyQt6.QtPrintSupport import QPrintDialog, QPrinter
 
-        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
-        if self.original_filename:
-            printer.setDocName(self.original_filename)
-        else:
-            printer.setDocName("Document")
-
+        printer = self._build_printer()
         dialog = QPrintDialog(printer, self)
         dialog.setMinMax(1, len(self.page_rects))
         if dialog.exec() != QPrintDialog.DialogCode.Accepted:
@@ -566,6 +772,13 @@ class ExportPrintMixin:
 
         if printer.pageOrder() == QPrinter.PageOrder.LastPageFirst:
             page_indices.reverse()
+        self._render_document_to_printer(printer, page_indices=page_indices)
+
+    def _render_document_to_printer(self, printer, page_indices: list[int] | None = None):
+        if not self.doc or not self.page_rects:
+            return
+        if page_indices is None:
+            page_indices = list(range(len(self.page_rects)))
         if not page_indices:
             return
 
@@ -575,6 +788,7 @@ class ExportPrintMixin:
 
         ghost_visible = False
         preview_visible = False
+        redact_preview_visible = False
         drawing_visible = False
         if self.ghost_item:
             ghost_visible = self.ghost_item.isVisible()
@@ -582,16 +796,28 @@ class ExportPrintMixin:
         if self.highlight_preview_item:
             preview_visible = self.highlight_preview_item.isVisible()
             self.highlight_preview_item.setVisible(False)
+        if getattr(self, "redaction_preview_item", None):
+            redact_preview_visible = self.redaction_preview_item.isVisible()
+            self.redaction_preview_item.setVisible(False)
         if self.current_drawing_path:
             drawing_visible = self.current_drawing_path.isVisible()
             self.current_drawing_path.setVisible(False)
+        redaction_items = [it for it in self.scene.items() if isinstance(it, RedactionItem)]
+        for rit in redaction_items:
+            rit.set_print_mode(True)
         search_items_to_restore = []
-        for item in getattr(self, "search_highlight_items", []):
+        for item in (
+            *getattr(self, "search_highlight_items", []),
+            *getattr(self, "_text_select_items", []),
+            *getattr(self, "_form_highlight_items", []),
+        ):
             if item.isVisible():
                 search_items_to_restore.append(item)
                 item.setVisible(False)
         if hasattr(self, "floating_menu"):
             self.floating_menu.hide()
+        if hasattr(self, "multi_select_menu"):
+            self.multi_select_menu.hide()
 
         painter = QPainter()
         try:
@@ -633,14 +859,19 @@ class ExportPrintMixin:
                     if not printer.newPage():
                         raise RuntimeError("Printer rejected newPage() during multi-page print.")
 
-                # Lazily upgrade ONLY the currently printed page to 300 DPI to avoid OOM on large PDFs
+                # Lazily upgrade ONLY the currently printed page to 300 DPI (and always force light mode!)
                 bg_item = self.pdf_bg_items[page_num] if 0 <= page_num < len(self.pdf_bg_items) else None
                 saved_pm = None
                 saved_tf = None
-                if bg_item is not None and self._page_rendered_scales.get(page_num, 0.0) < print_render_scale:
+                needs_print_rerender = bool(getattr(self, "dark_page_mode", False)) or (
+                    self._page_rendered_scales.get(page_num, 0.0) < print_render_scale
+                )
+                if bg_item is not None and needs_print_rerender:
                     saved_pm = bg_item.pixmap()
                     saved_tf = bg_item.transform()
-                    hi_pm, base_w, base_h, _ = self._render_page_pixmap(page, render_scale=print_render_scale)
+                    hi_pm, base_w, base_h, _ = self._render_page_pixmap(
+                        page, render_scale=print_render_scale, ignore_dark_mode=True
+                    )
                     self._apply_page_pixmap_to_item(bg_item, hi_pm, base_w, base_h)
 
                 try:
@@ -677,6 +908,16 @@ class ExportPrintMixin:
             if self.highlight_preview_item:
                 try:
                     self.highlight_preview_item.setVisible(preview_visible)
+                except RuntimeError:
+                    pass
+            if getattr(self, "redaction_preview_item", None):
+                try:
+                    self.redaction_preview_item.setVisible(redact_preview_visible)
+                except RuntimeError:
+                    pass
+            for rit in redaction_items:
+                try:
+                    rit.set_print_mode(False)
                 except RuntimeError:
                     pass
             if self.current_drawing_path:

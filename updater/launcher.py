@@ -299,6 +299,7 @@ def prepare_and_launch_updater(
 
     # 4. Close the main application cleanly so the updater can replace the .exe
     logger.info("Updater is ready; closing main application for update.")
+    editor._bypass_unsaved_prompt = True
     editor.close()
     app = QApplication.instance()
     if app is not None:

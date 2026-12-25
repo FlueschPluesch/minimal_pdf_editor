@@ -93,6 +93,8 @@ def destroy_qt_widget(widget) -> None:
     except RuntimeError:
         pass
     try:
+        if hasattr(widget, "_bypass_unsaved_prompt"):
+            widget._bypass_unsaved_prompt = True
         widget.close()
     except RuntimeError:
         pass

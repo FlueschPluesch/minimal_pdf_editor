@@ -8,9 +8,13 @@ from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPointF, QRect, QRectF,
 from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
 from PyQt6.QtWidgets import QMessageBox
 
+from editor.autosave import clear_autosave_snapshot
 from editor.constants import PDF_ZOOM
+from editor.forms_mixin import FormFieldHighlightItem
 from editor.pixmap_items import MovablePixmapItem
+from editor.redaction_item import RedactionItem
 from editor.text_highlight_items import HighlightItem, MovableTextItem
+from editor.viewer_mixin import TextSelectionHighlightItem
 from editor.widgets import SearchHighlightItem
 
 logger = logging.getLogger(__name__)
@@ -28,7 +32,29 @@ class StateHistoryMixin:
         self.z_highlight = 10.0
         self.z_general = 100.0
         self.z_comment = 1000.0
+        self._current_revision = 0
+        self._saved_revision = 0
+        self._next_revision = 0
+        self.is_dirty = False
         self.update_undo_redo_buttons()
+        if hasattr(self, "update_window_title"):
+            self.update_window_title()
+
+    def mark_clean(self):
+        """Mark the current document revision as saved (clears the dirty indicator and session autosave)."""
+        self._saved_revision = getattr(self, "_current_revision", 0)
+        self._sync_dirty_state()
+        if getattr(self, "_autosave_owned_by_session", False):
+            clear_autosave_snapshot()
+            self._autosave_owned_by_session = False
+
+    def _sync_dirty_state(self):
+        has_doc = getattr(self, "doc", None) is not None
+        cur_rev = getattr(self, "_current_revision", 0)
+        saved_rev = getattr(self, "_saved_revision", 0)
+        self.is_dirty = bool(has_doc and cur_rev != saved_rev)
+        if hasattr(self, "update_window_title"):
+            self.update_window_title()
 
     def get_state(self):
         items_data = []
@@ -39,13 +65,29 @@ class StateHistoryMixin:
                 continue
             if item == self.highlight_preview_item:
                 continue
-            if isinstance(item, SearchHighlightItem):
+            if item == getattr(self, "redaction_preview_item", None):
+                continue
+            if isinstance(item, (SearchHighlightItem, TextSelectionHighlightItem, FormFieldHighlightItem)):
                 continue
 
             pos = item.pos()
             scale = item.scale()
             rot = item.rotation()
             origin = item.transformOriginPoint()
+
+            if isinstance(item, RedactionItem):
+                r = item.rect()
+                items_data.append(
+                    {
+                        "type": "redaction",
+                        "x": pos.x() + r.x(),
+                        "y": pos.y() + r.y(),
+                        "w": r.width(),
+                        "h": r.height(),
+                        "z": item.zValue(),
+                    }
+                )
+                continue
 
             if isinstance(item, HighlightItem):
                 r = item.rect()
@@ -69,25 +111,28 @@ class StateHistoryMixin:
 
             if isinstance(item, MovableTextItem):
                 c = item.defaultTextColor()
-                items_data.append(
-                    {
-                        "type": "text",
-                        "text": item.toPlainText(),
-                        "x": pos.x(),
-                        "y": pos.y(),
-                        "scale": scale,
-                        "rotation": rot,
-                        "origin": [origin.x(), origin.y()],
-                        "color": [c.red(), c.green(), c.blue()],
-                        "font_size": item.font_size,
-                        "letter_spacing": item.letter_spacing,
-                        "font_family": getattr(item, "font_family", "Courier New"),
-                        "bold": getattr(item, "font_bold", False),
-                        "italic": getattr(item, "font_italic", False),
-                        "underline": getattr(item, "font_underline", False),
-                        "z": item.zValue(),
-                    }
-                )
+                text_entry = {
+                    "type": "text",
+                    "text": item.toPlainText(),
+                    "x": pos.x(),
+                    "y": pos.y(),
+                    "scale": scale,
+                    "rotation": rot,
+                    "origin": [origin.x(), origin.y()],
+                    "color": [c.red(), c.green(), c.blue()],
+                    "font_size": item.font_size,
+                    "letter_spacing": item.letter_spacing,
+                    "font_family": getattr(item, "font_family", "Courier New"),
+                    "bold": getattr(item, "font_bold", False),
+                    "italic": getattr(item, "font_italic", False),
+                    "underline": getattr(item, "font_underline", False),
+                    "alignment": getattr(item, "text_alignment", "left"),
+                    "z": item.zValue(),
+                }
+                bg_c = getattr(item, "bg_color", None)
+                if isinstance(bg_c, QColor) and bg_c.isValid():
+                    text_entry["bg_color"] = [bg_c.red(), bg_c.green(), bg_c.blue()]
+                items_data.append(text_entry)
             elif isinstance(item, MovablePixmapItem):
                 c = getattr(item, "color", Qt.GlobalColor.black)
                 qc = c if isinstance(c, QColor) else QColor(c)
@@ -160,6 +205,17 @@ class StateHistoryMixin:
                 rot = item_data.get("rotation", 0.0)
                 saved_origin = item_data.get("origin")
 
+                if t == "redaction":
+                    rect = QRectF(0, 0, item_data["w"], item_data["h"])
+                    item = RedactionItem(rect)
+                    item.setPos(x, y)
+                    red_z = item_data.get("z", max(900.0, self.z_general))
+                    item.setZValue(red_z)
+                    if red_z > self.z_general:
+                        self.z_general = red_z
+                    self.scene.addItem(item)
+                    continue
+
                 if t == "highlight":
                     c = item_data.get("color", [255, 235, 0])
                     color = QColor(c[0], c[1], c[2])
@@ -193,6 +249,12 @@ class StateHistoryMixin:
                     bold = item_data.get("bold", False)
                     italic = item_data.get("italic", False)
                     underline = item_data.get("underline", False)
+                    bg_arr = item_data.get("bg_color")
+                    bg_qcolor = (
+                        QColor(bg_arr[0], bg_arr[1], bg_arr[2])
+                        if isinstance(bg_arr, list) and len(bg_arr) >= 3
+                        else None
+                    )
                     item = MovableTextItem(
                         item_data["text"],
                         font_size=item_data.get("font_size", 16),
@@ -201,6 +263,8 @@ class StateHistoryMixin:
                         bold=bold,
                         italic=italic,
                         underline=underline,
+                        bg_color=bg_qcolor,
+                        alignment=item_data.get("alignment", "left"),
                     )
                     color_arr = item_data.get("color", [0, 0, 0])
                     item.setDefaultTextColor(QColor(color_arr[0], color_arr[1], color_arr[2]))
@@ -270,6 +334,8 @@ class StateHistoryMixin:
                             self.z_general = item_data["z"]
                         self.scene.addItem(item)
             self.refresh_search_if_active()
+            if hasattr(self, "pages_sidebar") and self.pages_sidebar is not None and self.pages_sidebar.isVisible():
+                self.pages_sidebar.refresh_notes()
             return True
         except Exception:
             logger.error("Failed to restore state", exc_info=True)
@@ -721,6 +787,7 @@ class StateHistoryMixin:
             "z_general": self.z_general,
             "z_comment": self.z_comment,
             "pages_modified": bool(getattr(self, "pages_modified", False)),
+            "rev_id": int(getattr(self, "_current_revision", 0)),
         }
 
     def _commit_history_snapshot(self, state):
@@ -730,7 +797,12 @@ class StateHistoryMixin:
         if len(self.undo_stack) > self.max_history:
             self.undo_stack.pop(0)
         self.redo_stack.clear()
+        self._next_revision = int(getattr(self, "_next_revision", 0)) + 1
+        self._current_revision = self._next_revision
+        self._sync_dirty_state()
         self.update_undo_redo_buttons()
+        if hasattr(self, "_update_welcome_overlay"):
+            self._update_welcome_overlay()
 
     def _save_history_coalesced(self, key):
         if not self._history_coalesce_timer.isActive() or self._history_coalesce_key != key:
@@ -764,7 +836,13 @@ class StateHistoryMixin:
 
         # Restore state from undo stack
         prev_state = self.undo_stack.pop()
+        if "rev_id" in prev_state:
+            self._current_revision = int(prev_state["rev_id"])
+        else:
+            self._next_revision = int(getattr(self, "_next_revision", 0)) + 1
+            self._current_revision = self._next_revision
         self._apply_history_state(prev_state)
+        self._sync_dirty_state()
         self.update_undo_redo_buttons()
 
     def redo(self):
@@ -779,7 +857,13 @@ class StateHistoryMixin:
 
         # Restore state from redo stack
         next_state = self.redo_stack.pop()
+        if "rev_id" in next_state:
+            self._current_revision = int(next_state["rev_id"])
+        else:
+            self._next_revision = int(getattr(self, "_next_revision", 0)) + 1
+            self._current_revision = self._next_revision
         self._apply_history_state(next_state)
+        self._sync_dirty_state()
         self.update_undo_redo_buttons()
 
     def _apply_history_state(self, state):
@@ -802,7 +886,8 @@ class StateHistoryMixin:
                     item not in self.pdf_bg_items
                     and item != self.ghost_item
                     and item != self.highlight_preview_item
-                    and not isinstance(item, SearchHighlightItem)
+                    and item != getattr(self, "redaction_preview_item", None)
+                    and not isinstance(item, (SearchHighlightItem, TextSelectionHighlightItem, FormFieldHighlightItem))
                 ):
                     if isinstance(item, HighlightItem):
                         self._safe_remove_scene_item(item.comment_box)

@@ -77,6 +77,7 @@ class UpdateCheckDialog(QDialog):
         api_url: str = GITHUB_LATEST_RELEASE_API,
         allow_insecure_local: bool = False,
         auto_start: bool = True,
+        preloaded_info: Optional[ReleaseInfo] = None,
     ):
         super().__init__(parent)
         self.current_version = current_version or DEFAULT_APP_VERSION
@@ -194,7 +195,9 @@ class UpdateCheckDialog(QDialog):
 
         layout.addLayout(btn_row)
 
-        if auto_start:
+        if preloaded_info is not None:
+            self.on_check_success(preloaded_info)
+        elif auto_start:
             self.start_check()
 
     def start_check(self):

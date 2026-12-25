@@ -3,14 +3,16 @@ import logging
 import os
 
 import pymupdf as fitz
-from PyQt6.QtCore import QStandardPaths, Qt
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QStandardPaths, Qt
 from PyQt6.QtGui import QImage, QPixmap, QTransform
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QLineEdit, QMessageBox
 
 from editor.constants import PAGE_SPACING, PDF_ZOOM
 from editor.pdf_fonts import detect_pdf_encryption_method
 from editor.pixmap_items import MovablePixmapItem
+from editor.redaction_item import RedactionItem
 from editor.text_highlight_items import HighlightItem, MovableTextItem
+from editor.welcome_widget import record_recent_file
 from editor.widgets import SearchHighlightItem
 
 logger = logging.getLogger(__name__)
@@ -28,12 +30,123 @@ class DocumentMixin:
             self.doc = None
 
     def open_pdf_dialog(self):
+        if hasattr(self, "_confirm_discard_unsaved_changes") and not self._confirm_discard_unsaved_changes():
+            return
         last_dir = self.settings.value(
             "last_pdf_dir", QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
         )
         file_path, _ = QFileDialog.getOpenFileName(self, "Open PDF", last_dir, "PDF Files (*.pdf)")
         if file_path:
             self.open_pdf_file(file_path)
+
+    def open_recent_pdf(self, file_path: str) -> bool:
+        """Open a PDF from the recent files list after confirming unsaved changes."""
+        if not file_path:
+            return False
+        if hasattr(self, "_confirm_discard_unsaved_changes") and not self._confirm_discard_unsaved_changes():
+            return False
+        ok = self.open_pdf_file(file_path)
+        if not ok and hasattr(self, "refresh_recent_files_ui"):
+            self.refresh_recent_files_ui()
+        return ok
+
+    def new_blank_pdf(self, width: float = 595.0, height: float = 842.0, *, prompt_if_dirty: bool = True) -> bool:
+        """Create a new single-page blank PDF (A4 by default) in memory."""
+        if prompt_if_dirty and hasattr(self, "_confirm_discard_unsaved_changes"):
+            if not self._confirm_discard_unsaved_changes():
+                return False
+        try:
+            with fitz.open() as temp_doc:
+                temp_doc.new_page(width=float(width), height=float(height))
+                raw_bytes = temp_doc.tobytes(garbage=4, deflate=True)
+            new_doc = fitz.open("pdf", raw_bytes)
+        except Exception as e:
+            logger.error(f"Failed to create blank PDF: {e}", exc_info=True)
+            QMessageBox.critical(self, "Error Creating PDF", f"Could not create a new blank PDF:\n\n{e}")
+            return False
+
+        self._close_doc()
+        self.current_file_path = None
+        self.last_saved_path = None
+        self.current_pdf_dir = None
+        self.original_filename = "Untitled"
+        self.original_pdf_bytes = raw_bytes
+        self.pdf_password = None
+        self.pdf_encryption_method = None
+        self.pdf_permissions = None
+        self.pdf_auth_level = 0
+        self.pdf_owner_only_encrypted = False
+        self.pdf_security_modified = False
+        self.doc = new_doc
+        self.pages_modified = False
+        self._reset_history_for_new_document()
+        self.load_pdf()
+        return True
+
+    def create_pdf_from_images(self, image_paths: list[str], *, prompt_if_dirty: bool = True) -> bool:
+        """Create a new multi-page PDF with one page per valid image file."""
+        valid_paths = [p for p in image_paths if p and os.path.isfile(p)]
+        if not valid_paths:
+            return False
+        if prompt_if_dirty and hasattr(self, "_confirm_discard_unsaved_changes"):
+            if not self._confirm_discard_unsaved_changes():
+                return False
+
+        try:
+            with fitz.open() as temp_doc:
+                added = 0
+                for img_path in valid_paths:
+                    pm = QPixmap(img_path)
+                    if pm.isNull() or pm.width() <= 0 or pm.height() <= 0:
+                        continue
+                    # Fit image cleanly onto an A4 page preserving orientation and aspect ratio
+                    img_w, img_h = float(pm.width()), float(pm.height())
+                    page_w, page_h = (842.0, 595.0) if img_w > img_h else (595.0, 842.0)
+                    margin = 24.0
+                    avail_w = max(1.0, page_w - 2.0 * margin)
+                    avail_h = max(1.0, page_h - 2.0 * margin)
+                    scale = min(avail_w / img_w, avail_h / img_h)
+                    draw_w = img_w * scale
+                    draw_h = img_h * scale
+                    x0 = (page_w - draw_w) / 2.0
+                    y0 = (page_h - draw_h) / 2.0
+
+                    ba = QByteArray()
+                    buf = QBuffer(ba)
+                    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                    pm.toImage().save(buf, "PNG")
+                    page = temp_doc.new_page(width=page_w, height=page_h)
+                    page.insert_image(fitz.Rect(x0, y0, x0 + draw_w, y0 + draw_h), stream=bytes(ba.data()))
+                    added += 1
+
+                if added == 0:
+                    QMessageBox.warning(self, "Invalid Image", "None of the dropped image files could be loaded.")
+                    return False
+                raw_bytes = temp_doc.tobytes(garbage=4, deflate=True)
+            new_doc = fitz.open("pdf", raw_bytes)
+        except Exception as e:
+            logger.error(f"Failed to create PDF from images: {e}", exc_info=True)
+            QMessageBox.critical(self, "Error Creating PDF", f"Could not create PDF from images:\n\n{e}")
+            return False
+
+        first_abs = os.path.abspath(valid_paths[0])
+        self._close_doc()
+        self.current_file_path = None
+        self.last_saved_path = None
+        self.current_pdf_dir = os.path.dirname(first_abs)
+        self.original_filename = os.path.splitext(os.path.basename(first_abs))[0]
+        self.original_pdf_bytes = raw_bytes
+        self.pdf_password = None
+        self.pdf_encryption_method = None
+        self.pdf_permissions = None
+        self.pdf_auth_level = 0
+        self.pdf_owner_only_encrypted = False
+        self.pdf_security_modified = False
+        self.doc = new_doc
+        self.pages_modified = True
+        self._reset_history_for_new_document()
+        self.load_pdf()
+        return True
 
     def _authenticate_pdf_doc(self, doc, filepath="", preset_password=None, title="Password Protected PDF"):
         """Prompt for password if a PyMuPDF document is encrypted; return True if unlocked."""
@@ -191,19 +304,26 @@ class DocumentMixin:
             return False
 
         # Commit validated document state cleanly (existing document remains untouched on any error above)
+        abs_file_path = os.path.abspath(file_path)
         self._close_doc()
-        self.settings.setValue("last_pdf_dir", os.path.dirname(os.path.abspath(file_path)))
-        self.current_pdf_dir = os.path.dirname(os.path.abspath(file_path))
-        self.original_filename = os.path.splitext(os.path.basename(file_path))[0]
+        self.settings.setValue("last_pdf_dir", os.path.dirname(abs_file_path))
+        self.current_file_path = abs_file_path
+        self.last_saved_path = None
+        self.current_pdf_dir = os.path.dirname(abs_file_path)
+        self.original_filename = os.path.splitext(os.path.basename(abs_file_path))[0]
         self.original_pdf_bytes = new_original_bytes
         self.pdf_password = enc_password
         self.pdf_encryption_method = enc_method
         self.pdf_permissions = enc_perms
         self.pdf_auth_level = enc_auth_level
         self.pdf_owner_only_encrypted = owner_only_encrypted
+        self.pdf_security_modified = False
         self.doc = new_doc
         self.pages_modified = False
         self._reset_history_for_new_document()
+        record_recent_file(getattr(self, "settings", None), abs_file_path)
+        if hasattr(self, "refresh_recent_files_ui"):
+            self.refresh_recent_files_ui()
 
         if restored_state_json is not None:
             self.load_pdf(refresh_search=False)
@@ -253,7 +373,7 @@ class DocumentMixin:
         hi = min(len(self.page_rects) - 1, last + buffer_pages)
         return list(range(lo, hi + 1))
 
-    def _render_page_pixmap(self, page, render_scale=None):
+    def _render_page_pixmap(self, page, render_scale=None, *, ignore_dark_mode: bool = False):
         """Render a PDF page natively at target screen resolution while preserving exact 150-DPI scene bounds."""
         base_irect = (page.rect * fitz.Matrix(PDF_ZOOM, PDF_ZOOM)).irect
         base_w = max(1, base_irect.width)
@@ -264,6 +384,15 @@ class DocumentMixin:
         pix = page.get_pixmap(matrix=mat, alpha=False)
 
         img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+        if not ignore_dark_mode and getattr(self, "dark_page_mode", False):
+            # Display-only eye-friendly inversion (softened charcoal floor; never touches exports or prints)
+            img.invertPixels(QImage.InvertMode.InvertRgb)
+            from PyQt6.QtGui import QColor, QPainter
+
+            p = QPainter(img)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Lighten)
+            p.fillRect(img.rect(), QColor(28, 28, 32))
+            p.end()
         pixmap = QPixmap.fromImage(img)
         return pixmap, base_w, base_h, eff_scale
 
@@ -384,6 +513,16 @@ class DocumentMixin:
 
         self._rendered_pdf_scale = eff_scale
         self.scene.setSceneRect(self.scene.itemsBoundingRect())
+        if hasattr(self, "_update_welcome_overlay"):
+            self._update_welcome_overlay()
+        if hasattr(self, "update_window_title"):
+            self.update_window_title()
+        if hasattr(self, "_refresh_viewer_overlays"):
+            self._refresh_viewer_overlays()
+        if hasattr(self, "_refresh_form_fields"):
+            self._refresh_form_fields()
+        if hasattr(self, "pages_sidebar") and self.pages_sidebar is not None and self.pages_sidebar.isVisible():
+            self.pages_sidebar.refresh_thumbnails()
         self.on_scroll_changed()
 
         if refresh_search and hasattr(self, "search_input") and self.search_input.text().strip():
@@ -398,6 +537,8 @@ class DocumentMixin:
                 self.btn_search_prev.setEnabled(False)
             if hasattr(self, "btn_search_next"):
                 self.btn_search_next.setEnabled(False)
+        if hasattr(self, "view") and self.view is not None:
+            self.view.setFocus()
 
     def on_scroll_changed(self):
         self.update_page_info()
@@ -445,11 +586,15 @@ class DocumentMixin:
     def update_page_info(self):
         if not self.doc or not self.page_rects:
             self.lbl_page_info.setText(" Page: - / - ")
+            if hasattr(self, "pages_sidebar") and self.pages_sidebar is not None:
+                self.pages_sidebar.set_active_page(0)
             return
 
         current_page = self._get_current_page_index() + 1
         total_pages = len(self.doc)
         self.lbl_page_info.setText(f" Page: {current_page} / {total_pages} ")
+        if hasattr(self, "pages_sidebar") and self.pages_sidebar is not None and self.pages_sidebar.isVisible():
+            self.pages_sidebar.set_active_page(current_page - 1)
 
     @staticmethod
     def _page_scene_height(page):
@@ -466,9 +611,11 @@ class DocumentMixin:
                 continue
             if item == self.highlight_preview_item:
                 continue
+            if item == getattr(self, "redaction_preview_item", None):
+                continue
             if isinstance(item, SearchHighlightItem):
                 continue
-            if isinstance(item, (HighlightItem, MovableTextItem, MovablePixmapItem)):
+            if isinstance(item, (HighlightItem, RedactionItem, MovableTextItem, MovablePixmapItem)):
                 centers.append(item.sceneBoundingRect().center().y())
         return centers
 
@@ -543,59 +690,110 @@ class DocumentMixin:
         insert_after, ok = QInputDialog.getInt(
             self, "Insert PDF", "Insert after page number (0 for beginning):", total_pages, 0, total_pages
         )
-
         if ok:
-            insert_idx = insert_after
-            try:
-                with open(file_path, "rb") as f:
-                    insert_bytes = f.read()
-                with fitz.open("pdf", insert_bytes) as insert_doc:
-                    if insert_doc.needs_pass and not self._authenticate_pdf_doc(
-                        insert_doc, title="Unlock Inserted PDF"
-                    ):
-                        return
-                    num_inserted_pages = len(insert_doc)
-                    if num_inserted_pages <= 0:
-                        QMessageBox.warning(self, "Warning", "The selected PDF has no pages to insert.")
-                        return
-                    height_to_shift = sum(
-                        self._page_scene_height(insert_doc[i]) + PAGE_SPACING for i in range(num_inserted_pages)
-                    )
-                    with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
-                        temp_doc.insert_pdf(insert_doc, start_at=insert_idx)
-                        new_bytes = self._temp_doc_tobytes(temp_doc)
-            except Exception as e:
-                logger.error(f"Failed to insert PDF '{file_path}': {e}", exc_info=True)
-                QMessageBox.critical(self, "Error Inserting PDF", f"Could not insert PDF file:\n{file_path}\n\n{e}")
-                return
+            self.insert_pdf_files([file_path], insert_after=insert_after)
 
-            self.settings.setValue("last_pdf_dir", os.path.dirname(os.path.abspath(file_path)))
-            self.save_to_history()
+    def insert_pdf_files(self, file_paths: list[str], insert_after: int | None = None) -> bool:
+        """Atomically insert one or more PDF files into the current document after insert_after."""
+        if not self.doc or not file_paths:
+            return False
 
-            # Save state and shift items belonging to pages at or after insert_idx
-            state_json = self.get_state()
-            item_centers = self._collect_item_center_ys()
-            state = json.loads(state_json)
+        total_pages = len(self.doc)
+        insert_idx = total_pages if insert_after is None else max(0, min(total_pages, int(insert_after)))
+        cur_insert_idx = insert_idx
+        height_to_shift = 0.0
+        last_valid_path = None
 
-            for idx, item in enumerate(state.get("items", [])):
-                center_y = item_centers[idx] if idx < len(item_centers) else item["y"]
-                page_match = self._get_page_for_y_nearest(center_y)
-                if page_match is not None and page_match["page_num"] >= insert_idx:
-                    item["y"] += height_to_shift
+        try:
+            with fitz.open("pdf", self.original_pdf_bytes) as temp_doc:
+                for file_path in file_paths:
+                    with open(file_path, "rb") as f:
+                        insert_bytes = f.read()
+                    with fitz.open("pdf", insert_bytes) as insert_doc:
+                        if insert_doc.needs_pass and not self._authenticate_pdf_doc(
+                            insert_doc, filepath=file_path, title="Unlock Inserted PDF"
+                        ):
+                            return False
+                        num_inserted_pages = len(insert_doc)
+                        if num_inserted_pages <= 0:
+                            QMessageBox.warning(
+                                self,
+                                "Warning",
+                                f"The selected PDF has no pages to insert:\n{file_path}",
+                            )
+                            return False
+                        height_to_shift += sum(
+                            self._page_scene_height(insert_doc[i]) + PAGE_SPACING
+                            for i in range(num_inserted_pages)
+                        )
+                        temp_doc.insert_pdf(insert_doc, start_at=cur_insert_idx)
+                        cur_insert_idx += num_inserted_pages
+                        last_valid_path = file_path
+                new_bytes = self._temp_doc_tobytes(temp_doc)
+        except Exception as e:
+            logger.error(f"Failed to insert PDF '{file_paths}': {e}", exc_info=True)
+            QMessageBox.critical(
+                self,
+                "Error Inserting PDF",
+                f"Could not insert PDF file:\n{file_paths[0]}\n\n{e}",
+            )
+            return False
 
-            modified_state_json = json.dumps(state)
+        if last_valid_path:
+            self.settings.setValue("last_pdf_dir", os.path.dirname(os.path.abspath(last_valid_path)))
+        self.save_to_history()
 
-            self._close_doc()
-            self.original_pdf_bytes = new_bytes
-            self.doc = fitz.open("pdf", self.original_pdf_bytes)
-            self.pages_modified = True
+        # Save state and shift items belonging to pages at or after insert_idx
+        state_json = self.get_state()
+        item_centers = self._collect_item_center_ys()
+        state = json.loads(state_json)
 
-            self.load_pdf(refresh_search=False)
-            self.restore_state(modified_state_json)
-            self.on_scroll_changed()
+        for idx, item in enumerate(state.get("items", [])):
+            center_y = item_centers[idx] if idx < len(item_centers) else item["y"]
+            page_match = self._get_page_for_y_nearest(center_y)
+            if page_match is not None and page_match["page_num"] >= insert_idx:
+                item["y"] += height_to_shift
+
+        modified_state_json = json.dumps(state)
+
+        self._close_doc()
+        self.original_pdf_bytes = new_bytes
+        self.doc = fitz.open("pdf", self.original_pdf_bytes)
+        self.pages_modified = True
+
+        self.load_pdf(refresh_search=False)
+        self.restore_state(modified_state_json)
+        self.on_scroll_changed()
+        return True
+
+    def add_dropped_image(self, file_path: str, scene_pos=None) -> bool:
+        """Place a dropped image directly onto the current PDF canvas."""
+        if not self.doc or not file_path:
+            return False
+        pixmap = QPixmap(file_path)
+        if pixmap.isNull() or pixmap.width() <= 0 or pixmap.height() <= 0:
+            QMessageBox.warning(self, "Error", f"Failed to load image file:\n{file_path}")
+            return False
+
+        self.save_to_history()
+        if pixmap.width() > 300:
+            pixmap = pixmap.scaledToWidth(300, Qt.TransformationMode.SmoothTransformation)
+        item = MovablePixmapItem(pixmap, img_path=file_path, item_type="image")
+        scale = self.last_scales.get("image", 1.0)
+        item.setScale(scale)
+        rect = item.boundingRect()
+        if scene_pos is None:
+            scene_pos = self.view.mapToScene(self.view.viewport().rect().center())
+        item.setPos(scene_pos.x() - (rect.width() * scale) / 2.0, scene_pos.y() - (rect.height() * scale) / 2.0)
+        self.scene.addItem(item)
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self.bring_to_front(item)
+        return True
 
     def add_blank_page(self):
         if not self.doc:
+            self.new_blank_pdf(prompt_if_dirty=False)
             return
 
         total_pages = len(self.doc)

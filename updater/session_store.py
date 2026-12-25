@@ -405,6 +405,8 @@ def capture_editor_session(editor, session_dir: str) -> str:
         "original_pdf_hash": original_pdf_hash,
         "original_filename": editor.original_filename,
         "current_file_path": getattr(editor, "current_file_path", None),
+        "last_saved_path": getattr(editor, "last_saved_path", None),
+        "is_dirty": bool(getattr(editor, "is_dirty", False)),
         "current_pdf_dir": editor.current_pdf_dir,
         "session_save_dir": editor.session_save_dir,
         "pages_modified": bool(getattr(editor, "pages_modified", False)),
@@ -413,6 +415,7 @@ def capture_editor_session(editor, session_dir: str) -> str:
         "pdf_permissions": pdf_perms if (pdf_password or pdf_owner_only_encrypted) else None,
         "pdf_auth_level": pdf_auth_level if pdf_password else 0,
         "pdf_owner_only_encrypted": pdf_owner_only_encrypted,
+        "pdf_security_modified": bool(getattr(editor, "pdf_security_modified", False)) if has_document else False,
         "z_highlight": float(getattr(editor, "z_highlight", 10.0)),
         "z_general": float(getattr(editor, "z_general", 100.0)),
         "z_comment": float(getattr(editor, "z_comment", 1000.0)),
@@ -451,6 +454,9 @@ def capture_editor_session(editor, session_dir: str) -> str:
         "font_bold": bool(editor.btn_bold.isChecked()) if hasattr(editor, "btn_bold") else False,
         "font_italic": bool(editor.btn_italic.isChecked()) if hasattr(editor, "btn_italic") else False,
         "font_underline": bool(editor.btn_underline.isChecked()) if hasattr(editor, "btn_underline") else False,
+        "font_size": float(editor.spin_font_size.value()) if hasattr(editor, "spin_font_size") else 16.0,
+        "text_bg_enabled": bool(getattr(editor, "text_bg_enabled", False)),
+        "text_alignment": str(getattr(editor, "text_alignment", "left")),
         "letter_spacing": float(editor.spin_spacing.value()) if hasattr(editor, "spin_spacing") else 0.0,
         "rotation": float(editor.spin_rotation.value()) if hasattr(editor, "spin_rotation") else 0.0,
     }
@@ -486,6 +492,8 @@ def _cleanup_failed_document_restore(editor, new_doc) -> None:
     editor.pages_modified = False
     editor.pdf_password = None
     editor.pdf_encryption_method = None
+    if hasattr(editor, "pdf_security_modified"):
+        editor.pdf_security_modified = False
     editor.pdf_permissions = None
     editor.pdf_auth_level = 0
     editor.pdf_owner_only_encrypted = False
@@ -802,6 +810,26 @@ def restore_editor_session(editor, session_dir: str) -> bool:
                 btn.setChecked(bool(payload.get(key, False)))
                 btn.blockSignals(False)
 
+        if hasattr(editor, "spin_font_size") and "font_size" in payload:
+            try:
+                editor.spin_font_size.blockSignals(True)
+                editor.spin_font_size.setValue(max(6.0, min(144.0, float(payload["font_size"]))))
+                editor.spin_font_size.blockSignals(False)
+            except (TypeError, ValueError):
+                pass
+
+        if "text_bg_enabled" in payload:
+            editor.text_bg_enabled = bool(payload["text_bg_enabled"])
+            if hasattr(editor, "btn_text_bg"):
+                editor.btn_text_bg.blockSignals(True)
+                editor.btn_text_bg.setChecked(editor.text_bg_enabled)
+                editor.btn_text_bg.blockSignals(False)
+
+        if "text_alignment" in payload and payload["text_alignment"] in ("left", "center", "right"):
+            editor.text_alignment = payload["text_alignment"]
+            if hasattr(editor, "_sync_text_align_button"):
+                editor._sync_text_align_button(editor.text_alignment)
+
         if hasattr(editor, "spin_spacing"):
             editor.spin_spacing.blockSignals(True)
             editor.spin_spacing.setValue(parsed_letter_spacing)
@@ -827,6 +855,8 @@ def restore_editor_session(editor, session_dir: str) -> bool:
             editor.original_filename = payload.get("original_filename")
             if "current_file_path" in payload:
                 editor.current_file_path = payload.get("current_file_path")
+            if "last_saved_path" in payload:
+                editor.last_saved_path = payload.get("last_saved_path")
             editor.current_pdf_dir = payload.get("current_pdf_dir")
             editor.session_save_dir = payload.get("session_save_dir")
             editor.pages_modified = bool(payload.get("pages_modified", False))
@@ -835,6 +865,7 @@ def restore_editor_session(editor, session_dir: str) -> bool:
             editor.pdf_permissions = restored_enc_perms
             editor.pdf_auth_level = restored_auth_level
             editor.pdf_owner_only_encrypted = restored_owner_only
+            editor.pdf_security_modified = bool(payload.get("pdf_security_modified", False))
             editor.doc = new_doc
             committed_doc = True
 
@@ -863,6 +894,14 @@ def restore_editor_session(editor, session_dir: str) -> bool:
 
             editor.undo_stack = restored_undo
             editor.redo_stack = restored_redo
+            if payload.get("is_dirty"):
+                editor._next_revision = max(int(getattr(editor, "_next_revision", 0)), len(restored_undo) + 1)
+                editor._current_revision = editor._next_revision
+                editor._saved_revision = -1
+            if hasattr(editor, "_sync_dirty_state"):
+                editor._sync_dirty_state()
+            if hasattr(editor, "_update_mark_color_btn"):
+                editor._update_mark_color_btn()
             editor.update_undo_redo_buttons()
 
             if isinstance(search_query, str) and search_query.strip() and hasattr(editor, "search_input"):
@@ -891,6 +930,7 @@ def restore_editor_session(editor, session_dir: str) -> bool:
             editor.pdf_permissions = None
             editor.pdf_auth_level = 0
             editor.pdf_owner_only_encrypted = False
+            editor.pdf_security_modified = False
             editor.pages_modified = False
 
         logger.info(f"Restored editor session successfully from {norm_session_dir}")

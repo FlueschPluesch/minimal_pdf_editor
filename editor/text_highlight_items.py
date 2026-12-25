@@ -1,5 +1,5 @@
 from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTransform
+from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QTextOption, QTransform
 from PyQt6.QtWidgets import (
     QGraphicsLineItem,
     QGraphicsRectItem,
@@ -19,6 +19,8 @@ class MovableTextItem(QGraphicsTextItem):
         bold=False,
         italic=False,
         underline=False,
+        bg_color=None,
+        alignment="left",
     ):
         super().__init__(text)
         self.setFlags(
@@ -31,11 +33,13 @@ class MovableTextItem(QGraphicsTextItem):
         self.resizing = False
         self.handle_size = 3
         self.font_family = font_family
-        self.font_size = font_size
+        self.font_size = float(font_size)
         self.letter_spacing = letter_spacing
         self.font_bold = bold
         self.font_italic = italic
         self.font_underline = underline
+        self.bg_color = QColor(bg_color) if bg_color is not None and QColor(bg_color).isValid() else None
+        self.text_alignment = alignment if alignment in ("left", "center", "right") else "left"
 
         font = QFont(font_family)
         font.setPointSizeF(float(font_size))
@@ -45,11 +49,45 @@ class MovableTextItem(QGraphicsTextItem):
         font.setUnderline(underline)
         self.setFont(font)
         self.document().setDocumentMargin(0)
+        self.set_text_alignment(self.text_alignment)
         self.setDefaultTextColor(Qt.GlobalColor.black)
         self.type_str = "text"
         self._pre_interaction_state = None
         self._orig_pos_snap = None
         self._orig_scale_snap = None
+
+    def set_font_size(self, point_size: float):
+        self.font_size = max(6.0, min(144.0, float(point_size)))
+        font = self.font()
+        font.setPointSizeF(self.font_size)
+        self.setFont(font)
+        self._apply_alignment_width()
+
+    def set_bg_color(self, color):
+        self.bg_color = QColor(color) if color is not None and QColor(color).isValid() else None
+        self.update()
+
+    def _apply_alignment_width(self):
+        opt = self.document().defaultTextOption()
+        if self.text_alignment == "center":
+            opt.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        elif self.text_alignment == "right":
+            opt.setAlignment(Qt.AlignmentFlag.AlignRight)
+        else:
+            opt.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self.document().setDefaultTextOption(opt)
+        if self.text_alignment != "left" and "\n" in self.toPlainText():
+            self.setTextWidth(-1)
+            natural_w = self.document().idealWidth()
+            if natural_w > 0:
+                self.setTextWidth(natural_w)
+        else:
+            self.setTextWidth(-1)
+
+    def set_text_alignment(self, alignment: str):
+        self.text_alignment = alignment if alignment in ("left", "center", "right") else "left"
+        self._apply_alignment_width()
+        self.update()
 
     def get_handle_size(self):
         scale = self.scale() if self.scale() > 0 else 1.0
@@ -252,6 +290,7 @@ class MovableTextItem(QGraphicsTextItem):
                 return
             old_tl = self.mapToScene(QPointF(0, 0))
             self.setPlainText(text)
+            self._apply_alignment_width()
             self.setTransformOriginPoint(self.boundingRect().center())
             self.setPos(self.pos() + (old_tl - self.mapToScene(QPointF(0, 0))))
             if editor and hasattr(editor, "refresh_search_if_active"):
@@ -262,6 +301,12 @@ class MovableTextItem(QGraphicsTextItem):
         event.accept()
 
     def paint(self, painter, option, widget=None):
+        if isinstance(self.bg_color, QColor) and self.bg_color.isValid():
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self.bg_color)
+            painter.drawRect(self.boundingRect())
+            painter.restore()
         state = option.state
         option.state &= ~QStyle.StateFlag.State_Selected
         super().paint(painter, option, widget)

@@ -14,7 +14,7 @@ except ImportError:
     winreg = None
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap, QPolygonF
+from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import QApplication, QMessageBox, QProxyStyle, QStyle, QStyleFactory
 
 from editor.constants import PROJECT_ROOT
@@ -280,6 +280,33 @@ class DarkFusionProxyStyle(QProxyStyle):
                 h = 2.8 if element == QStyle.PrimitiveElement.PE_IndicatorArrowDown else 2.5
                 poly = QPolygonF([QPointF(cx, cy + h), QPointF(cx - w, cy - h), QPointF(cx + w, cy - h)])
             painter.drawPolygon(poly)
+            painter.restore()
+            return
+        if element == QStyle.PrimitiveElement.PE_IndicatorCheckBox:
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+            checked = bool(option.state & QStyle.StateFlag.State_On)
+            hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+            r = QRectF(option.rect).adjusted(1.0, 1.0, -1.0, -1.0)
+            side = min(r.width(), r.height())
+            box = QRectF(r.center().x() - side / 2.0, r.center().y() - side / 2.0, side, side)
+            if checked:
+                fill = QColor("#007acc") if enabled else QColor("#2a5470")
+                border = QColor("#0099ff") if (enabled and hovered) else fill
+            else:
+                fill = QColor("#2d2d30") if enabled else QColor("#252526")
+                border = QColor("#777777") if (enabled and hovered) else QColor("#555555")
+            painter.setPen(QPen(border, 1.2))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(box, 3.0, 3.0)
+            if checked:
+                ck_color = QColor("#ffffff") if enabled else QColor("#a8c4d8")
+                pen = QPen(ck_color, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                x0, y0, w, h = box.x(), box.y(), box.width(), box.height()
+                painter.drawLine(QPointF(x0 + w * 0.22, y0 + h * 0.52), QPointF(x0 + w * 0.42, y0 + h * 0.72))
+                painter.drawLine(QPointF(x0 + w * 0.42, y0 + h * 0.72), QPointF(x0 + w * 0.78, y0 + h * 0.28))
             painter.restore()
             return
         super().drawPrimitive(element, option, painter, widget)
