@@ -124,9 +124,6 @@ class PageOpsMixin:
         new_target = new_metrics[target_idx]
         delta_h = new_target["height"] - old_target["height"]
 
-        # Track exact post-restore target centers for rotated MovableTextItem / MovablePixmapItem
-        recenter_targets: dict[int, tuple[float, float]] = {}
-
         for idx, item_data in enumerate(items_data):
             live_item = live_items[idx] if idx < len(live_items) else None
             center = live_item.sceneBoundingRect().center() if live_item is not None else QPointF(item_data["x"], item_data["y"])
@@ -156,17 +153,23 @@ class PageOpsMixin:
                     item_data["w"] = nw
                     item_data["h"] = nh
                 else:
-                    local_cx = float(center.x())
-                    local_cy = float(center.y()) - old_target["start_y"]
-                    ncx, ncy = self._rotate_point_cw(
-                        local_cx, local_cy, old_target["width"], old_target["height"], delta_cw
+                    # Rotate the item's pivot in page coordinates. The local transform
+                    # already handles rotation and (possibly non-uniform) scale about it.
+                    ox, oy = item_data.get("origin", (0.0, 0.0))
+                    nx, ny = self._rotate_point_cw(
+                        item_data["x"] + ox,
+                        item_data["y"] + oy - old_target["start_y"],
+                        old_target["width"],
+                        old_target["height"],
+                        delta_cw,
                     )
+                    item_data["x"] = nx - ox
+                    item_data["y"] = new_target["start_y"] + ny - oy
                     old_rot = float(item_data.get("rotation", 0.0))
                     new_rot = (old_rot + delta_cw) % 360.0
                     if new_rot > 180.0:
                         new_rot -= 360.0
                     item_data["rotation"] = new_rot
-                    recenter_targets[idx] = (ncx, new_target["start_y"] + ncy)
 
         self._close_doc()
         self.original_pdf_bytes = new_bytes
@@ -175,17 +178,6 @@ class PageOpsMixin:
 
         self.load_pdf(refresh_search=False)
         self.restore_state(json.dumps(state))
-
-        # Align rotated text/pixmap items precisely to their computed scene centers (zero drift!)
-        if recenter_targets:
-            # restore_state adds items in items_data order; scene.items() returns newest first
-            restored_live = list(reversed(list(self._iter_serialized_scene_items())))
-            if len(restored_live) == len(items_data):
-                for idx, (tcx, tcy) in recenter_targets.items():
-                    it = restored_live[idx]
-                    cur_c = it.sceneBoundingRect().center()
-                    it.setPos(it.pos() + QPointF(tcx - cur_c.x(), tcy - cur_c.y()))
-            self.refresh_search_if_active()
 
         self.jump_to_page(target_idx)
         return True
@@ -622,9 +614,6 @@ class PageOpsMixin:
             return False
 
         old_metrics = self._compute_page_layout_metrics(self.doc)
-        old_crop_origins = [
-            (float(self.doc[i].cropbox.x0), float(self.doc[i].cropbox.y0)) for i in range(len(self.doc))
-        ]
         target_set = set(page_indices)
 
         try:
@@ -640,30 +629,30 @@ class PageOpsMixin:
                     )
                     if changed <= 0:
                         return False
-                    new_crop_origins = [
-                        (float(temp_doc[i].cropbox.x0), float(temp_doc[i].cropbox.y0))
-                        for i in range(len(temp_doc))
-                    ]
                     new_metrics = self._compute_page_layout_metrics(temp_doc)
                     new_bytes = self._temp_doc_tobytes(temp_doc)
                 elif mode == "reset_crop":
                     changed = reset_crop_to_mediabox(temp_doc, page_indices=page_indices)
                     if changed <= 0:
                         return False
-                    new_crop_origins = [
-                        (float(temp_doc[i].cropbox.x0), float(temp_doc[i].cropbox.y0))
-                        for i in range(len(temp_doc))
-                    ]
                     new_metrics = self._compute_page_layout_metrics(temp_doc)
                     new_bytes = self._temp_doc_tobytes(temp_doc)
                 else:
                     new_bytes = build_a4_normalized_pdf_bytes(temp_doc, page_indices=page_indices)
                     with fitz.open("pdf", new_bytes) as norm_doc:
                         new_metrics = self._compute_page_layout_metrics(norm_doc)
-                        new_crop_origins = [
-                            (float(norm_doc[i].cropbox.x0), float(norm_doc[i].cropbox.y0))
-                            for i in range(len(norm_doc))
-                        ]
+
+                # CropBox is unrotated, whereas annotations live in the displayed
+                # page axes. Compare both boxes in those axes at the same origin.
+                crop_shifts = {}
+                if mode in ("crop", "reset_crop"):
+                    for pnum in target_set:
+                        if 0 <= pnum < len(temp_doc):
+                            before = self.doc[pnum]
+                            matrix = fitz.Matrix(before.rotation)
+                            old_box = before.cropbox * matrix
+                            new_box = temp_doc[pnum].cropbox * matrix
+                            crop_shifts[pnum] = (old_box.tl - new_box.tl) * PDF_ZOOM
         except ValueError as e:
             QMessageBox.warning(self, "Invalid Crop Margins", str(e))
             return False
@@ -689,20 +678,18 @@ class PageOpsMixin:
             rel_y = float(item_data["y"]) - old_m["start_y"]
 
             if mode in ("crop", "reset_crop"):
-                if pnum in target_set:
-                    dx_pt = old_crop_origins[pnum][0] - new_crop_origins[pnum][0]
-                    dy_pt = old_crop_origins[pnum][1] - new_crop_origins[pnum][1]
-                    item_data["x"] = rel_x + dx_pt * PDF_ZOOM
-                    item_data["y"] = new_m["start_y"] + rel_y + dy_pt * PDF_ZOOM
-                else:
-                    item_data["y"] = new_m["start_y"] + rel_y
+                shift = crop_shifts.get(pnum, fitz.Point(0, 0))
+                item_data["x"] = rel_x + shift.x
+                item_data["y"] = new_m["start_y"] + rel_y + shift.y
             else:
                 if pnum in target_set and old_m["width"] > 0 and old_m["height"] > 0:
                     scale = min(new_m["width"] / old_m["width"], new_m["height"] / old_m["height"])
                     pad_x = (new_m["width"] - old_m["width"] * scale) / 2.0
                     pad_y = (new_m["height"] - old_m["height"] * scale) / 2.0
-                    item_data["x"] = pad_x + rel_x * scale
-                    item_data["y"] = new_m["start_y"] + pad_y + rel_y * scale
+                    # Scale the pivot with the page, keeping the item's local origin.
+                    ox, oy = item_data.get("origin", (0.0, 0.0))
+                    item_data["x"] = pad_x + (rel_x + ox) * scale - ox
+                    item_data["y"] = new_m["start_y"] + pad_y + (rel_y + oy) * scale - oy
                     t = item_data.get("type")
                     if t in ("highlight", "redaction"):
                         item_data["w"] = float(item_data["w"]) * scale

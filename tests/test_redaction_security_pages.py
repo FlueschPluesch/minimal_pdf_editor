@@ -323,6 +323,126 @@ class TestPagesSidebarAndPageOperations(Batch2BaseTest):
         self.editor.undo()
         self.assertEqual(self.editor.doc[0].rotation, 270)
 
+    def test_rotate_middle_page_keeps_the_right_annotation_at_each_center(self):
+        path = self._write_file("stacked.pdf", _make_multipage_pdf(["A", "B", "C"]))
+        self.assertTrue(self.editor.open_pdf_file(path))
+        rows = self.editor.page_rects
+        pixmap = QPixmap(60, 30)
+        pixmap.fill(QColor("blue"))
+        image = MovablePixmapItem(pixmap, item_type="image")
+        image.setScaleXY(1.7, 0.6)
+        for item, page, x, z in (
+            (MovableTextItem("first"), 0, 60, 130),
+            (image, 1, 110, 120),
+            (MovableTextItem("middle"), 1, 270, 110),
+            (MovableTextItem("last"), 2, 190, 100),
+        ):
+            item.setTransformOriginPoint(QPointF(12, 7))
+            item.setRotation(25)
+            item.setPos(x, rows[page]["start_y"] + 180)
+            item.setZValue(z)
+            self.editor.scene.addItem(item)
+
+        def centers():
+            return {
+                item.zValue(): item.sceneBoundingRect().center()
+                for item in self.editor._iter_serialized_scene_items()
+            }
+
+        before = centers()
+        self.assertTrue(self.editor.rotate_page(90, page_idx=1))
+        after = centers()
+        offset = rows[1]["start_y"]
+        self.assertEqual(after[130], before[130])
+        for z in (110, 120):
+            self.assertAlmostEqual(after[z].x(), rows[1]["height"] - (before[z].y() - offset), delta=0.1)
+            self.assertAlmostEqual(after[z].y(), offset + before[z].x(), delta=0.1)
+        self.assertAlmostEqual(after[100].x(), before[100].x(), delta=0.1)
+        self.assertAlmostEqual(
+            after[100].y() - self.editor.page_rects[2]["start_y"],
+            before[100].y() - rows[2]["start_y"], delta=0.1,
+        )
+        self.editor.undo()
+        self.assertEqual(centers(), before)
+        self.editor.redo()
+        self.assertEqual(centers(), after)
+        self.assertTrue(self.editor.rotate_page(-90, page_idx=1))
+        for z, point in centers().items():
+            self.assertLess((point - before[z]).manhattanLength(), 0.1)
+
+    def test_a4_preserves_pivots_and_equal_z_stacking(self):
+        path = self._write_file("fit.pdf", _make_multipage_pdf(["A"], width=288, height=432))
+        self.assertTrue(self.editor.open_pdf_file(path))
+        for text in ("below", "above"):
+            item = MovableTextItem(text)
+            item.setPos(80, 160)
+            item.setTransformOriginPoint(QPointF(40, 20))
+            item.setRotation(30)
+            item.setScale(1.5)
+            item.setZValue(100)
+            self.editor.scene.addItem(item)
+        before = item.sceneBoundingRect().center()
+        self.assertTrue(self.editor.apply_crop_or_normalize({"mode": "normalize_a4", "page_indices": [0]}))
+        items = list(self.editor._iter_serialized_scene_items())
+        rect = self.editor.doc[0].rect
+        factor = rect.height / 432
+        pad = (rect.width - 288 * factor) * PDF_ZOOM / 2
+        after = next(it for it in items if it.toPlainText() == "above").sceneBoundingRect().center()
+        self.assertAlmostEqual(after.x(), pad + factor * before.x(), delta=1)
+        self.assertAlmostEqual(after.y(), factor * before.y(), delta=1)
+        self.assertEqual([it.toPlainText() for it in items], ["above", "below"])
+
+    def test_a4_keeps_rotated_pdf_content_under_its_annotation(self):
+        with fitz.open() as doc:
+            for angle in (0, 90, 180, 270):
+                page = doc.new_page(width=320, height=480)
+                page.draw_rect(fitz.Rect(76, 113, 116, 153), fill=(1, 0, 0))
+                page.set_cropbox(fitz.Rect(16, 24, 304, 456))
+                page.set_rotation(angle)
+            path = self._write_file("targets.pdf", doc.tobytes())
+        self.assertTrue(self.editor.open_pdf_file(path))
+        for i, page in enumerate(self.editor.doc):
+            center = fitz.Point(80, 109) * page.rotation_matrix
+            marker = HighlightItem(QRectF(0, 0, 12, 12), QColor("yellow"))
+            marker.setPos(center.x * PDF_ZOOM - 6, self.editor.page_rects[i]["start_y"] + center.y * PDF_ZOOM - 6)
+            self.editor.scene.addItem(marker)
+        self.assertTrue(self.editor.apply_crop_or_normalize({"mode": "normalize_a4", "page_indices": [0, 1, 2, 3]}))
+        for item in self.editor._iter_serialized_scene_items():
+            pos = item.sceneBoundingRect().center()
+            row = self.editor._get_page_for_y_nearest(pos.y())
+            page = self.editor.doc[row["page_num"]]
+            pixel = page.get_pixmap().pixel(round(pos.x() / PDF_ZOOM), round((pos.y() - row["start_y"]) / PDF_ZOOM))
+            self.assertEqual(pixel, (255, 0, 0), msg=f"page {row['page_num']}")
+
+    def test_asymmetric_crop_moves_annotations_in_display_axes(self):
+        with fitz.open() as doc:
+            for angle in (0, 90, 180, 270):
+                page = doc.new_page(width=300, height=400)
+                page.set_rotation(angle)
+            path = self._write_file("crop.pdf", doc.tobytes())
+        self.assertTrue(self.editor.open_pdf_file(path))
+        for i, row in enumerate(self.editor.page_rects):
+            text = MovableTextItem(str(i))
+            text.setPos(180, row["start_y"] + 200)
+            self.editor.scene.addItem(text)
+
+        def check_offsets(margins):
+            for item in self.editor._iter_serialized_scene_items():
+                i = int(item.toPlainText())
+                left, top = margins[i]
+                y = item.y() - self.editor.page_rects[i]["start_y"]
+                self.assertAlmostEqual(item.x(), 180 - left * PDF_ZOOM * 72 / 25.4, delta=0.01)
+                self.assertAlmostEqual(y, 200 - top * PDF_ZOOM * 72 / 25.4, delta=0.01)
+
+        pages = [0, 1, 2, 3]
+        self.assertTrue(self.editor.apply_crop_or_normalize({
+            "mode": "crop", "page_indices": pages,
+            "left_mm": 2, "top_mm": 3, "right_mm": 5, "bottom_mm": 7,
+        }))
+        check_offsets([(2, 3), (7, 2), (5, 7), (3, 5)])
+        self.assertTrue(self.editor.apply_crop_or_normalize({"mode": "reset_crop", "page_indices": pages}))
+        check_offsets([(0, 0)] * 4)
+
     def test_reorder_duplicate_extract_and_pages_sidebar(self):
         in_path = self._write_file("multi.pdf", _make_multipage_pdf(["ALPHA", "BETA", "GAMMA"]))
         self.assertTrue(self.editor.open_pdf_file(in_path))

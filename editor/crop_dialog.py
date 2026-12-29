@@ -104,7 +104,15 @@ def build_a4_normalized_pdf_bytes(src_doc, *, page_indices: list[int]) -> bytes:
                 else:
                     new_w, new_h = _A4_WIDTH_PT, _A4_HEIGHT_PT
                 dst_page = out_doc.new_page(width=new_w, height=new_h)
-                dst_page.show_pdf_page(dst_page.rect, src_doc, idx, keep_proportion=True)
+                if src_page.rotation:
+                    # show_pdf_page uses unrotated content. Work on a single-page
+                    # copy so its clip box and the source document stay independent.
+                    with fitz.open() as source:
+                        source.insert_pdf(src_doc, from_page=idx, to_page=idx, links=False, annots=False, widgets=False)
+                        source[0].set_rotation(0)
+                        dst_page.show_pdf_page(dst_page.rect, source, 0, rotate=-src_page.rotation)
+                else:
+                    dst_page.show_pdf_page(dst_page.rect, src_doc, idx, keep_proportion=True)
             else:
                 out_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
         # Preserve TOC, metadata, and foreign embedded attachments (e.g. ZUGFeRD XML)
