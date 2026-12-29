@@ -193,7 +193,9 @@ class StateHistoryMixin:
             items = data.get("items", [])
             if not isinstance(items, list):
                 raise ValueError("Editor state 'items' field must be a list.")
-            for item_data in items:
+            # get_state() records the top item first. Add the bottom one first
+            # so annotations with the same Z value keep their stacking order.
+            for item_data in reversed(items):
                 if not isinstance(item_data, dict):
                     raise ValueError("Editor state item entry must be a JSON object.")
                 t = item_data["type"]
